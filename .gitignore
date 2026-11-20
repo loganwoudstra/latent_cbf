@@ -169,3 +169,5 @@ logs/
 
 # Personal notes (machine setup, IPs)
 notes.md
+
+*.pdf

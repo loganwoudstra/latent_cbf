@@ -76,6 +76,9 @@ def parse_args(argv=None):
                    help="Within a burst, chance the gripper command is also randomised")
     # episode length
     p.add_argument("--extra-steps", type=int, default=20, help="Steps recorded after the expert finishes")
+    p.add_argument("--extra-steps-range", type=int, nargs=2, default=None, metavar=("MIN", "MAX"),
+                   help="Sample the post-expert steps per episode instead (the expert keeps commanding its last "
+                        "waypoint, i.e. a long near-still hold of the lifted bag)")
     p.add_argument("--max-steps", type=int, default=200)
     p.add_argument("--compression", type=int, default=4, help="gzip level (0 = off)")
     args = p.parse_args(argv)
@@ -109,7 +112,8 @@ def run_episode(env, expert_cls, args, episode_idx):
     obs, info = env.reset(seed=seed)
     expert.reset()
     rec = EpisodeRecorder(obs, info)
-    extra = args.extra_steps
+    extra = (int(rng.integers(args.extra_steps_range[0], args.extra_steps_range[1] + 1))
+             if args.extra_steps_range else args.extra_steps)
     for t in range(env.max_episode_steps):
         a = expert.act()  # always called so the expert keeps tracking its plan
         if t in burst_steps:

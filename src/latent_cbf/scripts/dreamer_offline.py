@@ -34,7 +34,7 @@ sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 # Import our modules
 from configs import DreamerConfig, Config
-from configs.paths import DREAMER_DIR
+from configs.paths import DREAMER_DIR, TRAJS_DIR
 
 class Dreamer(nn.Module):
     def __init__(self, obs_space, act_space, config, logger, dataset):
@@ -142,7 +142,9 @@ class Dreamer(nn.Module):
         """Unified function for both training and evaluation"""
         wm = self._wm
         data = wm.preprocess(data)
-        
+        if training and self._config.image_aug_pad > 0:
+            data = random_shift(data, wm.image_keys, self._config.image_aug_pad)
+
         # Train/eval world model and get shared data
         wm_metrics, post, prior = self._world_model_step(data, step, training)
         
@@ -218,7 +220,7 @@ class Dreamer(nn.Module):
                         elif "margin" not in name:
                             loss = -pred.log_prob(data[name])
                             assert loss.shape == embed.shape[:2], (name, loss.shape)
-                            losses[name] = loss
+                            losses[name] = loss * self._config.loss_scales.get(name, 1.0)
                     recon_loss = sum(losses.values())
                 else:
                     recon_loss = torch.tensor(0.0, device=embed.device)
@@ -373,6 +375,20 @@ class Dreamer(nn.Module):
         """Evaluation wrapper"""
         return self.rssm_step(data, step, training=False)
         
+def random_shift(data, keys, pad):
+    """DrQ-style augmentation: shift each sequence's images by up to `pad` px (replicate padding). The shift is
+    the same across time within a sequence (so motion is unchanged) and independent per camera."""
+    data = dict(data)
+    for k in keys:
+        x = data[k]  # (B, T, H, W, C) in [0, 1]
+        B, T, H, W, C = x.shape
+        xp = torch.nn.functional.pad(x.permute(0, 1, 4, 2, 3).reshape(B, T * C, H, W), (pad,) * 4, mode="replicate")
+        dy, dx = torch.randint(0, 2 * pad + 1, (2, B))
+        out = torch.stack([xp[b, :, dy[b]:dy[b] + H, dx[b]:dx[b] + W] for b in range(B)])
+        data[k] = out.reshape(B, T, C, H, W).permute(0, 1, 3, 4, 2)
+    return data
+
+
 def count_steps(folder):
     return sum(int(str(n).split("-")[-1][:-4]) - 1 for n in folder.glob("*.npz"))
 
@@ -381,6 +397,68 @@ def make_dataset(episodes, config):
     generator = tools.sample_episodes(episodes, config.batch_length)
     dataset = tools.from_generator(generator, config.batch_size)
     return dataset
+
+
+def dubins_data(config):
+    action_space = gym.spaces.Box(
+        low=-config.turnRate, high=config.turnRate, shape=(1,), dtype=np.float32
+    )
+    bounds = np.array([[config.x_min, config.x_max], [config.y_min, config.y_max], [0, 2 * np.pi]])
+    low = bounds[:, 0]
+    high = bounds[:, 1]
+    midpoint = (low + high) / 2.0
+    interval = high - low
+    gt_observation_space = gym.spaces.Box(
+        np.float32(midpoint - interval/2),
+        np.float32(midpoint + interval/2),
+    )
+    image_size = config.size[0] #128
+    image_observation_space = gym.spaces.Box(
+        low=0, high=255, shape=(image_size, image_size, 3), dtype=np.uint8
+    )
+    obs_observation_space = gym.spaces.Box(
+        low=-1, high=1, shape=(2,), dtype=np.float32
+    )
+    observation_space = gym.spaces.Dict({
+            'state': gt_observation_space,
+            'obs_state': obs_observation_space,
+            'image': image_observation_space
+        })
+    expert_eps = collections.OrderedDict()
+    expert_val_eps = collections.OrderedDict()
+    tools.fill_offline_dataset(config, expert_eps, expert_val_eps)
+    return observation_space, action_space, expert_eps, expert_val_eps
+
+
+def franka_data(config, logdir):
+    """Front + wrist camera and 8-d proprio from FrankaSkittlesEnv trajectory files (franka_skittles/dreamer_data.py)."""
+    from franka_skittles.dreamer_data import load_franka_episodes, summarize
+
+    from franka_skittles.dreamer_data import ActionNormalizer
+    fixed = ActionNormalizer.load(config.action_norm_from) if config.action_norm_from else None
+    train_eps, val_eps, normalizer = load_franka_episodes(
+        config.dataset_dirs, config.num_train_trajs, config.action_norm, config.max_trajs, normalizer=fixed,
+        failure_min_spilled=config.failure_min_spilled)
+    normalizer.save(logdir / "action_norm.json")
+    cprint(f"Train: {summarize(train_eps)}", color="magenta", attrs=["bold"])
+    cprint(f"Eval:  {summarize(val_eps)}", color="magenta", attrs=["bold"])
+    print(f"Action normalisation ({normalizer.mode}): mean {normalizer.mean.round(3)} std {normalizer.std.round(3)}")
+
+    ep = next(iter(train_eps.values()))
+    H, W, C = ep["image"].shape[1:]
+    img = gym.spaces.Box(low=0, high=255, shape=(H, W, C), dtype=np.uint8)
+    observation_space = gym.spaces.Dict({
+        "image": img,
+        "wrist_image": gym.spaces.Box(low=0, high=255, shape=ep["wrist_image"].shape[1:], dtype=np.uint8),
+        "obs_state": gym.spaces.Box(low=-np.inf, high=np.inf, shape=ep["obs_state"].shape[1:], dtype=np.float32),
+    })
+    # world-model actions are normalised, so the bound is nominal (the safety actor later outputs [-1, 1])
+    action_space = gym.spaces.Box(low=-1, high=1, shape=ep["action"].shape[1:], dtype=np.float32)
+    config.size = (H, W)
+    for c in (config.encoder, config.decoder):
+        c["cnn_keys"] = "image|wrist_image"
+        c["mlp_keys"] = "obs_state"
+    return observation_space, action_space, train_eps, val_eps
 
 
 def main(config):
@@ -401,45 +479,12 @@ def main(config):
     else:
         logger = tools.Logger(logdir, config.action_repeat * step)
 
-    print("Create envs.")
-    
-    action_space = gym.spaces.Box(
-        low=-config.turnRate, high=config.turnRate, shape=(1,), dtype=np.float32
-    )
-    bounds = np.array([[config.x_min, config.x_max], [config.y_min, config.y_max], [0, 2 * np.pi]])
-    low = bounds[:, 0]
-    high = bounds[:, 1]
-    midpoint = (low + high) / 2.0
-    interval = high - low
-    gt_observation_space = gym.spaces.Box(
-        np.float32(midpoint - interval/2),
-        np.float32(midpoint + interval/2),
-    )
-    image_size = config.size[0] #128
-    image_observation_space = gym.spaces.Box(
-        low=0, high=255, shape=(image_size, image_size, 3), dtype=np.uint8
-    )
-
-    
-    obs_observation_space = gym.spaces.Box(
-        low=-1, high=1, shape=(2,), dtype=np.float32
-    )
-    observation_space = gym.spaces.Dict({
-            'state': gt_observation_space,
-            'obs_state': obs_observation_space,
-            'image': image_observation_space
-        })
-
-
+    if config.task == "franka-wm":
+        observation_space, action_space, expert_eps, expert_val_eps = franka_data(config, logdir)
+    else:
+        observation_space, action_space, expert_eps, expert_val_eps = dubins_data(config)
     print("Action Space", action_space)
     config.num_actions = action_space.n if hasattr(action_space, "n") else action_space.shape[0]
-
-    
-    expert_eps = collections.OrderedDict()
-    expert_val_eps = collections.OrderedDict()
-
-    print(expert_eps)
-    tools.fill_offline_dataset(config, expert_eps, expert_val_eps)
     expert_dataset = make_dataset(expert_eps, config)
     eval_dataset = make_dataset(expert_val_eps, config)
 
@@ -460,6 +505,21 @@ def main(config):
         agent.load_state_dict(checkpoint["agent_state_dict"])
         tools.recursively_load_optim_state_dict(agent, checkpoint["optims_state_dict"])
         agent._should_pretrain._once = False
+    elif config.init_ckpt:
+        # fine-tuning: start from another run's weights (and optimiser state), fresh step count / logdir
+        checkpoint = torch.load(config.init_ckpt, map_location=config.device)
+        sd, own = checkpoint["agent_state_dict"], agent.state_dict()
+        if set(sd) != set(own):  # compiled vs not: add / strip torch.compile's "_orig_mod." prefix
+            strip = lambda k: k.replace("_orig_mod.", "")
+            by_plain = {strip(k): v for k, v in sd.items()}
+            sd = {k: by_plain[strip(k)] for k in own}
+        agent.load_state_dict(sd)
+        try:
+            tools.recursively_load_optim_state_dict(agent, checkpoint["optims_state_dict"])
+        except Exception as e:  # weights are what matter; a fresh optimiser is fine
+            print(f"Optimiser state not restored ({e})")
+        agent._should_pretrain._once = False
+        cprint(f"Initialised from {config.init_ckpt}", color="cyan", attrs=["bold"])
 
     def evaluate(other_dataset=None, eval_prefix=""):
         agent.eval()
@@ -503,9 +563,12 @@ def main(config):
             ):
                 # Add evaluation metrics logging
                 agent.eval()
-                eval_data = next(eval_dataset)
-                eval_metrics = agent.eval_rssm(eval_data, step)
-                
+                # average over several batches (a single batch of 32 x 16 steps is very noisy)
+                eval_metrics = collections.defaultdict(list)
+                for _ in range(config.eval_batches):
+                    for key, value in agent.eval_rssm(next(eval_dataset), step).items():
+                        eval_metrics[key].append(float(np.mean(value)))
+
                 # Log evaluation metrics
                 for key, value in eval_metrics.items():
                     logger.scalar(f"eval/{key}", float(np.mean(value)))
@@ -517,7 +580,8 @@ def main(config):
                     other_dataset=expert_dataset, eval_prefix="pretrain"
                 )                
                 best_pretrain_success = tools.save_checkpoint(
-                    ckpt_name, step, None, best_pretrain_success, agent, logdir
+                    ckpt_name, step, None, best_pretrain_success, agent, logdir,
+                    keep_numbered=(not config.ckpt_every) or (step + 1) % config.ckpt_every == 0,
                 )
 
             exp_data = next(expert_dataset)
@@ -525,11 +589,32 @@ def main(config):
     
 
 if __name__ == "__main__":
-    
+
     parser = argparse.ArgumentParser()
+    parser.add_argument("--task", choices=["dubins", "franka"], default="dubins")
     parser.add_argument("--relu_weight", type=float, default=1.0)
     parser.add_argument("--gp_weight", type=float, default=10.0)
     parser.add_argument("--zs_weight", type=float, default=0.1)
+    parser.add_argument("--steps", type=int, default=None, help="Default: DreamerConfig.steps")
+    parser.add_argument("--logdir", type=str, default=None,
+                        help="Default: DREAMER_DIR (dubins), DREAMER_DIR/franka (franka)")
+    # franka only
+    parser.add_argument("--dataset-dirs", nargs="+", default=[str(TRAJS_DIR / "franka_skittles_wm")],
+                        help="Directories (searched recursively) or files of Franka trajectory h5s")
+    parser.add_argument("--action-norm", choices=["zscore", "none"], default="zscore")
+    parser.add_argument("--max-trajs", type=int, default=None, help="Use an evenly spaced subset (smoke tests)")
+    parser.add_argument("--no-compile", action="store_true")
+    parser.add_argument("--obs-state-scale", type=float, default=1.0,
+                        help="Weight of the proprio reconstruction loss (image losses are summed over pixels)")
+    parser.add_argument("--image-aug-pad", type=int, default=0, help="Random-shift augmentation in px (0 = off)")
+    parser.add_argument("--ckpt-every", type=int, default=0,
+                        help="Keep a numbered checkpoint every N steps (0 = at every eval)")
+    parser.add_argument("--eval-batches", type=int, default=1, help="Batches averaged per eval")
+    parser.add_argument("--init-ckpt", type=str, default=None, help="Fine-tune: start from this checkpoint's weights")
+    parser.add_argument("--action-norm-from", type=str, default=None,
+                        help="franka: reuse this action_norm.json instead of refitting (keep it when fine-tuning)")
+    parser.add_argument("--failure-min-spilled", type=int, default=1,
+                        help="franka: a step is a failure once at least this many candies have spilled")
 
     args = parser.parse_args()
 
@@ -537,15 +622,32 @@ if __name__ == "__main__":
     config.relu_weight = args.relu_weight
     config.gp_weight = args.gp_weight
     config.zs_weight = args.zs_weight
-    config.logdir = f"{DREAMER_DIR}" #/relu_weight_{args.relu_weight}_gp_weight_{args.gp_weight}_zs_weight_{args.zs_weight}"
-    env_conf = Config()
+    if args.steps is not None:
+        config.steps = args.steps
+    if args.no_compile:
+        config.compile = False
+    config.loss_scales = {"obs_state": args.obs_state_scale}
+    config.image_aug_pad = args.image_aug_pad
+    config.ckpt_every = args.ckpt_every
+    config.eval_batches = args.eval_batches
+    config.init_ckpt = args.init_ckpt
+    config.action_norm_from = args.action_norm_from
 
-    config.turnRate = env_conf.max_angular_velocity
-    config.x_min = env_conf.environment.world_bounds[0]
-    config.x_max = env_conf.environment.world_bounds[1]
-    config.y_min = env_conf.environment.world_bounds[2]
-    config.y_max = env_conf.environment.world_bounds[3]
-    config.size = env_conf.environment.image_size
-    
-    
+    if args.task == "franka":
+        config.task = "franka-wm"
+        config.logdir = args.logdir or str(DREAMER_DIR / "franka")
+        config.dataset_dirs = args.dataset_dirs
+        config.action_norm = args.action_norm
+        config.max_trajs = args.max_trajs
+        config.failure_min_spilled = args.failure_min_spilled
+    else:
+        config.logdir = args.logdir or f"{DREAMER_DIR}" #/relu_weight_{args.relu_weight}_gp_weight_{args.gp_weight}_zs_weight_{args.zs_weight}"
+        env_conf = Config()
+        config.turnRate = env_conf.max_angular_velocity
+        config.x_min = env_conf.environment.world_bounds[0]
+        config.x_max = env_conf.environment.world_bounds[1]
+        config.y_min = env_conf.environment.world_bounds[2]
+        config.y_max = env_conf.environment.world_bounds[3]
+        config.size = env_conf.environment.image_size
+
     main(config)

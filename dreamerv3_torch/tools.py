@@ -241,6 +241,7 @@ def save_checkpoint(
     best_score: float,
     agent: Any,
     logdir: str,
+    keep_numbered: bool = True,
 ) -> float:
     """
     Save the current model as the last model and if the current score is better than the best score, save it as the best model.
@@ -266,9 +267,9 @@ def save_checkpoint(
     # Always save the last model
     torch.save(items_to_save, logdir / f"{ckpt_name_str}.pt")
     ckpt_name_str += f"_{step}"
-    torch.save(items_to_save, logdir / f"{ckpt_name_str}.pt")
-
-    print("Saved last model to ", logdir / f"{ckpt_name_str}.pt")
+    if keep_numbered:
+        torch.save(items_to_save, logdir / f"{ckpt_name_str}.pt")
+        print("Saved last model to ", logdir / f"{ckpt_name_str}.pt")
 
     # If current score is better than the best score, save the model as the best model
     if score is not None and score <= best_score:

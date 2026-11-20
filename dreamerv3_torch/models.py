@@ -35,6 +35,7 @@ class WorldModel(nn.Module):
         self._config = config
         shapes = {k: tuple(v.shape) for k, v in obs_space.spaces.items()}
         self.encoder = networks.MultiEncoder(shapes, **config.encoder)
+        self.image_keys = list(self.encoder.cnn_shapes.keys())
         self.embed_size = self.encoder.outdim
         self.dynamics = networks.RSSM(
             config.dyn_stoch,
@@ -128,7 +129,8 @@ class WorldModel(nn.Module):
             k: torch.tensor(v, device=self._config.device, dtype=torch.float32)
             for k, v in obs.items()
         }
-        obs["image"] = obs["image"] / 255.0
+        for k in self.image_keys:  # "image" (Dubins), plus "wrist_image" (Franka)
+            obs[k] = obs[k] / 255.0
         if "discount" in obs:
             obs["discount"] *= self._config.discount
             # (batch_size, batch_length) -> (batch_size, batch_length, 1)
@@ -147,17 +149,17 @@ class WorldModel(nn.Module):
         states, _ = self.dynamics.observe(
             embed[:6, :5], data["action"][:6, :5], data["is_first"][:6, :5]
         )
-        recon = self.heads["decoder"](self.dynamics.get_feat(states))["image"].mode()[
-            :6
-        ]
-        #reward_post = self.heads["reward"](self.dynamics.get_feat(states)).mode()[:6]
+        # with several cameras, views are placed side by side (width axis)
+        cat_views = lambda d: torch.cat([d[k] for k in self.image_keys], 3)
+        recon_dists = self.heads["decoder"](self.dynamics.get_feat(states))
+        recon = cat_views({k: recon_dists[k].mode() for k in self.image_keys})[:6]
         init = {k: v[:, -1] for k, v in states.items()}
         prior = self.dynamics.imagine_with_action(data["action"][:6, 5:], init)
-        openl = self.heads["decoder"](self.dynamics.get_feat(prior))["image"].mode()
-        #reward_prior = self.heads["reward"](self.dynamics.get_feat(prior)).mode()
+        openl_dists = self.heads["decoder"](self.dynamics.get_feat(prior))
+        openl = cat_views({k: openl_dists[k].mode() for k in self.image_keys})
         # observed image is given until 5 steps
         model = torch.cat([recon[:, :5], openl], 1)
-        truth = data["image"][:6]
+        truth = cat_views(data)[:6]
         model = model
         error = (model - truth + 1.0) / 2.0
 

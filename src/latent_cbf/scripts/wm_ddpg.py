@@ -35,13 +35,14 @@ from PyHJ.data import Batch
 import matplotlib.pyplot as plt
 from configs import DreamerConfig, Config, get_diffusion_config
 from dreamer_offline import make_dataset
+from configs.paths import DIFFUSION_DIR, DREAMER_DIR, TRAJS_DIR
 from controllers.factory import create_controller_from_config
 
 
 
 
 
-def main(exp_config, config):
+def setup_dubins(exp_config, config):
     env = gymnasium.make(config.task, params = [config])
     config.num_actions = env.action_space.n if hasattr(env.action_space, "n") else env.action_space.shape[0]
     wm = models.WorldModel(env.observation_space_full, env.action_space, 0, config)
@@ -61,10 +62,39 @@ def main(exp_config, config):
     tools.fill_offline_dataset(config, expert_eps, expert_val_eps)
     offline_dataset = make_dataset(expert_eps, config)
 
-
-
     env.set_wm(wm, offline_dataset, config, dp)
+    return env, [wm, offline_dataset, config, dp]
 
+
+def setup_franka(config):
+    """Franka Skittles: world model from dreamer_offline.py --task franka, nominal policy from eval_franka_il.py's
+    FrankaDiffusionPolicy, reset windows from the world model's training split."""
+    from franka_skittles.world_model import build_wm, load_wm
+    from franka_skittles.diffusion_policy import FrankaDiffusionPolicy
+    from franka_skittles.dreamer_data import ActionNormalizer, load_franka_episodes, summarize
+
+    ckpt = Path(config.rssm_ckpt_path)
+    normalizer = ActionNormalizer.load(ckpt.parent / "action_norm.json")
+    train_eps, _, _ = load_franka_episodes(config.dataset_dirs, config.num_train_trajs, normalizer=normalizer)
+    print(f"Reset windows from: {summarize(train_eps)}")
+    wm, wm_config = build_wm(next(iter(train_eps.values())), config.device)
+    load_wm(wm, ckpt)
+    for k in ("num_actions", "encoder", "decoder"):
+        setattr(config, k, getattr(wm_config, k))
+    dp = FrankaDiffusionPolicy(config.dp_run_dir, device=config.device) if config.dp_prob > 0 else None
+
+    config.batch_size = 1
+    config.batch_length = 3
+    offline_dataset = make_dataset(train_eps, config)
+    params = [wm, offline_dataset, config, dp, normalizer]
+    return gymnasium.make(config.task, params=params), params
+
+
+def main(exp_config, config):
+    if config.task == "franka-wm":
+        env, env_params = setup_franka(config)
+    else:
+        env, env_params = setup_dubins(exp_config, config)
 
     # check if the environment has control and disturbance actions:
     assert hasattr(env, 'action_space') #and hasattr(env, 'action2_space'), "The environment does not have control and disturbance actions!"
@@ -75,10 +105,10 @@ def main(exp_config, config):
 
 
     train_envs = DummyVectorEnv(
-        [lambda: gymnasium.make(config.task, params = [wm, offline_dataset, config, dp]) for _ in range(config.training_num)]
+        [lambda: gymnasium.make(config.task, params = env_params) for _ in range(config.training_num)]
     )
     test_envs = DummyVectorEnv(
-        [lambda: gymnasium.make(config.task, params = [wm, offline_dataset, config, dp]) for _ in range(config.test_num)]
+        [lambda: gymnasium.make(config.task, params = env_params) for _ in range(config.test_num)]
     )
 
 
@@ -174,6 +204,7 @@ def main(exp_config, config):
 
 
     def save_best_fn(policy, epoch=epoch):
+        os.makedirs(log_path+"/epoch_id_{}".format(epoch), exist_ok=True)
         torch.save(
             policy.state_dict(), 
             os.path.join(
@@ -244,13 +275,34 @@ def main(exp_config, config):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--no_gp", action="store_true", default=False)
+    parser.add_argument("--task", choices=["dubins", "franka"], default="dubins")
+    # franka only
+    parser.add_argument("--rssm-ckpt", type=str, default=str(DREAMER_DIR / "franka" / "rssm_ckpt_15999.pt"))
+    parser.add_argument("--dp-run-dir", type=str, default=str(DIFFUSION_DIR / "franka_il"))
+    parser.add_argument("--dataset-dirs", nargs="+", default=[str(TRAJS_DIR / "franka_skittles_wm")])
+    parser.add_argument("--dp-prob", type=float, default=0.5, help="Fraction of imagined episodes replaying the nominal chunk")
+    parser.add_argument("--imag-len", type=int, default=8, help="Imagined steps per episode (paper: T = 8)")
+    parser.add_argument("--epochs", type=int, default=None, help="Default: DreamerConfig.total_episodes")
+    parser.add_argument("--step-per-epoch", type=int, default=None)
+    parser.add_argument("--logdir", type=str, default=None, help="franka default: the rssm checkpoint's directory")
     args = parser.parse_args()
-    exp_config = get_diffusion_config()
     config = DreamerConfig()
-    if args.no_gp:
-        config.no_gp = True
+    config.no_gp = args.no_gp
+    if args.epochs is not None:
+        config.total_episodes = args.epochs
+    if args.step_per_epoch is not None:
+        config.step_per_epoch = args.step_per_epoch
+    if args.task == "franka":
+        exp_config = None
+        config.task = "franka-wm"
+        config.rssm_ckpt_path = args.rssm_ckpt
+        config.logdir = args.logdir or str(Path(args.rssm_ckpt).parent)  # policies go to <logdir>/PyHJ/{gp,nogp}
+        config.dp_run_dir = args.dp_run_dir
+        config.dataset_dirs = args.dataset_dirs
+        config.dp_prob = args.dp_prob
+        config.imag_episode_len = args.imag_len
     else:
-        config.no_gp = False
-    config.size = exp_config.environment.image_size
-    config.turnRate = exp_config.max_angular_velocity
+        exp_config = get_diffusion_config()
+        config.size = exp_config.environment.image_size
+        config.turnRate = exp_config.max_angular_velocity
     main(exp_config, config)

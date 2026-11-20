@@ -64,6 +64,13 @@ class DreamerConfig:
     cont_head:  Dict[str, Any] = field(default_factory=lambda:{'layers': 2, 'loss_scale': 1.0, 'outscale': 1.0})
     margin_head:  Dict[str, Any] = field(default_factory=lambda:{'layers': 2, 'loss_scale': 1.0})
     grad_heads: List[str] = field(default_factory=lambda: ['decoder', 'cont'])
+    loss_scales: Dict[str, float] = field(default_factory=dict)  # per decoder key, default 1
+    image_aug_pad: int = 0  # random-shift augmentation (px), 0 = off
+    ckpt_every: int = 0  # keep numbered checkpoints every N steps (0 = at every eval)
+    eval_batches: int = 1
+    failure_min_spilled: int = 1  # franka only
+    init_ckpt: Optional[str] = None  # fine-tune from this checkpoint (dreamer_offline.py --init-ckpt)
+    action_norm_from: Optional[str] = None  # franka: reuse a saved action_norm.json
 
 
     discount: float = 0.997

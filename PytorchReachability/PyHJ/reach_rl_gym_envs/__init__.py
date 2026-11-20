@@ -20,3 +20,10 @@ register(
     reward_threshold=1e8,
 )
 
+
+register(
+    id="franka-wm",
+    entry_point="PyHJ.reach_rl_gym_envs.franka-wm-dp:Franka_WM_DP_Env",
+    max_episode_steps=64,
+    reward_threshold=1e8,
+)
