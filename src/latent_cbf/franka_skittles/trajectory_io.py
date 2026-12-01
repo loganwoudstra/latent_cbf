@@ -11,7 +11,7 @@ from typing import Dict, List
 
 import numpy as np
 
-ENV_ATTRS = ("image_size", "n_candies", "candy_radius", "bag_size", "max_episode_steps", "max_pos_step",
+ENV_ATTRS = ("image_size", "wm_image_size", "n_candies", "candy_radius", "bag_size", "max_episode_steps", "max_pos_step",
              "max_rot_step", "bag_pos_noise", "bag_yaw_range", "hand_yaw_noise", "hand_tilt_noise",
              "hand_start_pos")
 
@@ -21,6 +21,7 @@ class EpisodeRecorder:
 
     def __init__(self, obs: Dict, info: Dict):
         self.images, self.wrist, self.states = [obs["image"]], [obs["wrist_image"]], [obs["state"]]
+        self.extra = {k: [obs[k]] for k in obs if k.startswith(("image_", "wrist_image_"))}  # wm-resolution renders
         self.privileged = [self._priv(info)]
         self.actions, self.failures, self.perturbed = [], [], []
         self.info = info
@@ -31,6 +32,8 @@ class EpisodeRecorder:
 
     def add(self, action, obs: Dict, info: Dict, perturbed: bool = False):
         self.images.append(obs["image"]); self.wrist.append(obs["wrist_image"])
+        for k, v in self.extra.items():
+            v.append(obs[k])
         self.states.append(obs["state"]); self.privileged.append(self._priv(info))
         self.actions.append(np.asarray(action, np.float32)); self.failures.append(bool(info["failure"]))
         self.perturbed.append(bool(perturbed))
@@ -48,6 +51,8 @@ class EpisodeRecorder:
             data=dict(
                 observations=np.stack(self.images).astype(np.uint8),
                 wrist_observations=np.stack(self.wrist).astype(np.uint8),
+                **{("wrist_observations_" if k.startswith("wrist") else "observations_") + k.rsplit("_", 1)[1]:
+                   np.stack(v).astype(np.uint8) for k, v in self.extra.items()},
                 states=np.stack(self.states).astype(np.float32),
                 initial_state=np.asarray(self.states[0], np.float32),
                 privileged_states=np.stack(self.privileged),

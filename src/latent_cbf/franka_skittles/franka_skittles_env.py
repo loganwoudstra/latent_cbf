@@ -54,8 +54,12 @@ class FrankaSkittlesEnv(gym.Env):
                  hand_yaw_noise: float = 0.8,
                  hand_tilt_noise: float = 0.35,
                  hand_start_pos: Tuple[float, float, float] = (0.5, 0.0, 0.28),
+                 wm_image_size: int = 0,
                  seed: Optional[int] = None):
         self.image_size = image_size
+        # optional second, native-resolution render of both cameras for the world model (obs keys image_{s},
+        # wrist_image_{s}); the policy keeps `image_size`
+        self.wm_image_size = wm_image_size if wm_image_size and wm_image_size != image_size else 0
         self.n_candies = n_candies
         self.candy_radius = candy_radius
         self.bag_size = np.array(bag_size)
@@ -76,6 +80,7 @@ class FrankaSkittlesEnv(gym.Env):
         self.n_substeps = int(round(control_dt / self.model.opt.timestep))
         self.data = mujoco.MjData(self.model)
         self.renderer = mujoco.Renderer(self.model, image_size, image_size)
+        self.renderer_wm = mujoco.Renderer(self.model, self.wm_image_size, self.wm_image_size) if self.wm_image_size else None
 
         m = self.model
         self.arm_qadr = np.array([m.jnt_qposadr[m.joint(f"joint{i}").id] for i in range(1, 8)])
@@ -87,11 +92,16 @@ class FrankaSkittlesEnv(gym.Env):
         self.candy_qadr = np.array([m.jnt_qposadr[m.joint(f"candy{i}_free").id] for i in range(n_candies)])
 
         self.action_space = spaces.Box(-1.0, 1.0, shape=(7,), dtype=np.float32)
-        self.observation_space = spaces.Dict({
+        obs_sp = {
             "image": spaces.Box(0, 255, (image_size, image_size, 3), np.uint8),
             "wrist_image": spaces.Box(0, 255, (image_size, image_size, 3), np.uint8),
             "state": spaces.Box(-np.inf, np.inf, (8,), np.float32),  # eef pos (3), quat (4), gripper width (1)
-        })
+        }
+        if self.wm_image_size:
+            s = self.wm_image_size
+            obs_sp[f"image_{s}"] = spaces.Box(0, 255, (s, s, 3), np.uint8)
+            obs_sp[f"wrist_image_{s}"] = spaces.Box(0, 255, (s, s, 3), np.uint8)
+        self.observation_space = spaces.Dict(obs_sp)
         self.np_random = np.random.default_rng(seed)
 
     # ------------------------------------------------------------------ scene
@@ -294,18 +304,26 @@ class FrankaSkittlesEnv(gym.Env):
         d = self.data
         finger_width = d.qpos[self.model.jnt_qposadr[self.model.joint("finger_joint1").id]] * 2
         state = np.concatenate([d.site_xpos[self.tcp_site], self._site_quat(), [finger_width]])
-        return {
+        obs = {
             "image": self.render("front"),
             "wrist_image": self.render("wrist"),
             "state": state.astype(np.float32),
         }
+        if self.renderer_wm is not None:
+            s = self.wm_image_size
+            obs[f"image_{s}"] = self.render("front", self.renderer_wm)
+            obs[f"wrist_image_{s}"] = self.render("wrist", self.renderer_wm)
+        return obs
 
-    def render(self, camera: str = "front") -> np.ndarray:
-        self.renderer.update_scene(self.data, camera=camera)
-        return self.renderer.render().copy()
+    def render(self, camera: str = "front", renderer=None) -> np.ndarray:
+        r = renderer or self.renderer
+        r.update_scene(self.data, camera=camera)
+        return r.render().copy()
 
     def close(self) -> None:
         self.renderer.close()
+        if self.renderer_wm is not None:
+            self.renderer_wm.close()
 
     # ------------------------------------------------------------------ helpers for scripted experts
     def bag_point(self, local: np.ndarray) -> np.ndarray:

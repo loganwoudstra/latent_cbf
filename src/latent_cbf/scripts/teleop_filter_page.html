@@ -1,0 +1,367 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Latent CBF Teleop</title>
+<style>
+  :root {
+    --bg: #111418; --panel: #1a1f26; --line: #2a313b; --text: #e6e9ee; --muted: #8b95a3;
+    --v: #5aa9ff; --q: #ffb347; --bound: #9aa4b2; --margin: #7ddc8b;
+    --on: #2fbf71; --off: #6b7380; --warn: #ff5d5d; --interv: rgba(255, 93, 93, 0.18); --would: rgba(255, 179, 71, 0.14);
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text); font: 14px/1.4 system-ui, -apple-system, Segoe UI, sans-serif; }
+  header { display: flex; align-items: baseline; gap: 16px; padding: 10px 16px; border-bottom: 1px solid var(--line); flex-wrap: wrap; }
+  header h1 { font-size: 17px; margin: 0; font-weight: 600; }
+  header .sub { color: var(--muted); font-size: 13px; }
+  header .pad { margin-left: auto; font-size: 13px; color: var(--muted); }
+  header .pad.ok { color: var(--on); }
+  /* three columns: cameras | imagination + value chart | controls; stacks on narrower screens */
+  main { display: grid; gap: 12px; padding: 12px 16px; align-items: start;
+         grid-template-columns: minmax(0, 1.45fr) minmax(0, 1fr) 230px; grid-template-areas: "cam model side"; }
+  #camcol { grid-area: cam; } #modelcol { grid-area: model; } aside { grid-area: side; }
+  #camcol, #modelcol { display: flex; flex-direction: column; gap: 12px; min-width: 0; }
+  @media (max-width: 900px) { main { grid-template-columns: 1fr; grid-template-areas: "cam" "model" "side"; } }
+  /* short screens (laptops): tighter spacing; image sizes below also scale with the window height */
+  @media (max-height: 950px) {
+    body { font-size: 13px; } header { padding: 6px 14px; } main { gap: 8px; padding: 8px 12px; }
+    #camcol, #modelcol, .side { gap: 8px; } .card { padding: 8px; } h2 { margin-bottom: 5px; }
+    .filterbtn { font-size: 16px; padding: 7px; } .row { margin-top: 5px; } .resets { gap: 4px; }
+    select, button { padding: 4px 8px; } .legend { margin-top: 3px; gap: 4px 12px; }
+  }
+  .card { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 10px; }
+  .camwrap { position: relative; width: min(100%, 120vh); margin: 0 auto; }
+  .camwrap img { width: 100%; display: block; border-radius: 6px; background: #000; aspect-ratio: 2 / 1; }
+  #imag { display: block; max-width: 100%; max-height: 40vh; width: auto; margin: 0 auto; border-radius: 6px; }
+  .statusbody { display: flex; gap: 10px; align-items: flex-start; }
+  .statusbody .actbox { width: 150px; flex: none; }
+  .camwrap .lbl { position: absolute; top: 6px; font-size: 12px; color: #fff; background: rgba(0,0,0,.55); padding: 2px 7px; border-radius: 4px; }
+  .banner { position: absolute; left: 50%; top: 45%; transform: translate(-50%, -50%); font-size: 34px; font-weight: 700;
+            padding: 6px 22px; border-radius: 8px; background: rgba(200, 30, 30, .85); color: #fff; display: none; letter-spacing: 1px; }
+  .banner.show { display: block; }
+  .pausebadge { position: absolute; right: 8px; top: 6px; background: rgba(0,0,0,.7); padding: 2px 8px; border-radius: 4px; display: none; }
+  .pausebadge.show { display: block; }
+  canvas { width: 100%; display: block; }
+  .legend { display: flex; gap: 14px; flex-wrap: wrap; font-size: 12px; color: var(--muted); margin-top: 6px; }
+  .legend i { display: inline-block; width: 14px; height: 3px; vertical-align: middle; margin-right: 5px; border-radius: 2px; }
+  .side { display: flex; flex-direction: column; gap: 10px; }
+  details summary { cursor: pointer; color: var(--muted); font-size: 12px; text-transform: uppercase; letter-spacing: .06em; font-weight: 600; }
+  details[open] summary { margin-bottom: 8px; }
+  .filterbtn { width: 100%; font-size: 18px; font-weight: 700; padding: 10px; border-radius: 8px; border: 0; cursor: pointer; color: #fff; }
+  .filterbtn.on { background: var(--on); } .filterbtn.off { background: var(--off); }
+  .row { display: flex; gap: 8px; align-items: center; margin-top: 8px; }
+  .row label { color: var(--muted); min-width: 50px; font-size: 13px; }
+  .row input[type=range] { flex: 1; min-width: 0; }
+  .row .val { width: 34px; flex: none; text-align: right; font-variant-numeric: tabular-nums; }
+  select, button { background: #232a33; color: var(--text); border: 1px solid var(--line); border-radius: 6px; padding: 6px 10px; font: inherit; cursor: pointer; }
+  button:hover, select:hover { border-color: #46505d; }
+  .resets { display: grid; grid-template-columns: 1fr; gap: 6px; }
+  .resets button { text-align: left; }
+  .resets button kbd { float: right; }
+  kbd { font: 11px ui-monospace, monospace; color: var(--muted); border: 1px solid var(--line); border-radius: 4px; padding: 0 4px; }
+  .stats { display: grid; grid-template-columns: auto 1fr auto 1fr; gap: 1px 10px; margin: 0; flex: 1; min-width: 0; font-variant-numeric: tabular-nums; }
+  .stats dt { color: var(--muted); white-space: nowrap; } .stats dd { margin: 0; text-align: right; white-space: nowrap; }
+  .light { display: inline-block; width: 10px; height: 10px; border-radius: 50%; background: var(--off); margin-right: 6px; vertical-align: middle; }
+  .light.hot { background: var(--warn); box-shadow: 0 0 8px var(--warn); }
+  .light.warm { background: var(--q); }
+  h2 { font-size: 12px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); margin: 0 0 8px; font-weight: 600; }
+  .help { font-size: 12px; color: var(--muted); display: grid; grid-template-columns: auto 1fr; gap: 2px 10px; }
+  .err { color: var(--warn); font-size: 12px; white-space: pre-wrap; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Latent CBF teleop</h1>
+  <span class="sub" id="sub">connecting…</span>
+  <span class="pad" id="pad">no gamepad: press any button on it, or use the keyboard</span>
+</header>
+<main>
+  <section id="camcol">
+    <div class="card"><div class="camwrap">
+      <img id="cam" src="/stream.mjpg" alt="front and wrist camera">
+      <span class="lbl" style="left:8px">front</span>
+      <span class="lbl" style="left:calc(50% + 8px)">wrist</span>
+      <div class="banner" id="banner">SPILL</div>
+      <div class="pausebadge" id="pausebadge">paused</div>
+    </div></div>
+    <div class="card">
+      <h2>Status</h2>
+      <div class="statusbody">
+      <dl class="stats">
+        <dt>Filter</dt><dd><span class="light" id="ilight"></span><span id="itext">–</span></dd>
+        <dt>V(z)</dt><dd id="sv">–</dd>
+        <dt>Q(z, a_nom)</dt><dd id="sq">–</dd>
+        <dt>CBF bound</dt><dd id="sb">–</dd>
+        <dt>margin l(z)</dt><dd id="sm">–</dd>
+        <dt>gripper</dt><dd id="sg">–</dd>
+        <dt>bag lifted</dt><dd id="sbag">–</dd>
+        <dt title="hand position along the bag (bag frame), and which half">hand on bag</dt><dd id="sy">–</dd>
+        <dt>spilled</dt><dd id="ssp">–</dd>
+        <dt>step · filter</dt><dd id="st">–</dd>
+      </dl>
+      <div class="actbox" title="top view in the front camera's frame; bar: up / down">
+        <canvas id="act" height="100"></canvas>
+        <div class="legend"><span><i style="background:var(--q)"></i>you</span><span><i style="background:var(--v)"></i>executed</span></div>
+      </div>
+      </div>
+      <div class="err" id="err"></div>
+    </div>
+  </section>
+  <section id="modelcol">
+    <div class="card" id="imagcard">
+      <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:8px">
+        <h2 style="margin:0">World-model imagination</h2>
+        <label style="font-size:13px"><input type="checkbox" id="imagon" checked> live <kbd>I</kbd></label>
+        <select id="imagmode">
+          <option value="command">holding your current command</option>
+          <option value="safe">following π_safe</option>
+        </select>
+        <span class="sub" id="imaginfo" style="color:var(--muted);font-size:12px;margin-left:auto"></span>
+      </div>
+      <img id="imag" src="/imagine.mjpg" alt="decoded imagined frames">
+      <div class="sub" id="imagsum" style="margin-top:6px;font-size:13px"></div>
+      <div class="sub" style="margin-top:2px;font-size:12px;color:var(--muted)" title="From the last 3 real frames, the DINO-WM predicts DINOv3 tokens for the next steps; a display-only decoder turns them into images. The filter itself only uses the critic, not these rollouts.">Decoded DINO-WM rollout (top: front, bottom: wrist) · l = margin (&lt; 0: spill) · V = HJ value</div>
+    </div>
+    <div class="card">
+      <h2>Value along the episode</h2>
+      <canvas id="plot" height="190"></canvas>
+      <div class="legend">
+        <span><i style="background:var(--v)"></i>V(z) = Q(z, π_safe)</span>
+        <span><i style="background:var(--q)"></i>Q(z, a_nom)</span>
+        <span><i style="background:var(--bound)"></i>CBF bound α(V−ε)+ε</span>
+        <span><i style="background:var(--margin)"></i>tanh(l(z)/3) margin</span>
+        <span><i style="background:var(--interv);height:10px"></i>filter intervened</span>
+        <span><i style="background:var(--would);height:10px"></i>would intervene (filter off)</span>
+      </div>
+    </div>
+  </section>
+  <aside class="side">
+    <div class="card">
+      <button class="filterbtn on" id="filterbtn">FILTER ON</button>
+      <div class="row"><label>Filter</label>
+        <select id="mode"><option value="cbf">CBF</option><option value="lr">Least restrictive</option></select></div>
+      <div class="row"><label>α (CBF)</label><input type="range" id="alpha" min="0.5" max="0.99" step="0.01"><span class="val" id="alphav"></span></div>
+      <div class="row"><label>Speed</label><input type="range" id="speed" min="0.1" max="1" step="0.05" value="0.6"><span class="val" id="speedv">0.60</span></div>
+      <div class="row"><label>Flip</label>
+        <label style="min-width:0;color:var(--text)"><input type="checkbox" id="flipx"> L/R</label>
+        <label style="min-width:0;color:var(--text)"><input type="checkbox" id="flipy"> fwd/back</label></div>
+    </div>
+    <div class="card">
+      <h2>Reset</h2>
+      <div class="resets">
+        <button data-init="above_closed">Above the closed end (IC1) <kbd>X · 1</kbd></button>
+        <button data-init="above_open">Above the open end (IC2) <kbd>Y · 2</kbd></button>
+        <button data-init="free">Hand free (IC3) <kbd>Start · 3</kbd></button>
+        <button id="pause">Pause / resume <kbd>Back · P</kbd></button>
+      </div>
+      <div class="sub" id="scene" style="margin-top:8px;color:var(--muted);font-size:12px"></div>
+    </div>
+    <details class="card">
+      <summary>Controls</summary>
+      <div class="help">
+        <kbd>L stick · WASD</kbd><span>move (relative to the front camera)</span>
+        <kbd>R stick ↕ · R F</kbd><span>up / down</span>
+        <kbd>R stick ↔ · Q E</kbd><span>rotate</span>
+        <kbd>R2 · Space</kbd><span>open / close gripper</span>
+        <kbd>B · G</kbd><span>filter on / off</span>
+        <kbd>I</kbd><span>imagination preview on / off</span>
+      </div>
+    </details>
+  </aside>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+const post = (path, body) => fetch(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }).catch(() => {});
+const event = e => post("/event", e);
+
+let grip = false, speed = 0.6, state = null, lastReset = -1;
+// horizontal stick direction flips (default: left / right mirrored relative to the front camera); remembered per browser
+const load = (k, d) => { try { const v = localStorage.getItem(k); return v == null ? d : v === "1"; } catch (e) { return d; } };
+const save = (k, v) => { try { localStorage.setItem(k, v ? "1" : "0"); } catch (e) {} };
+let flipX = load("teleop.flipX", true), flipY = load("teleop.flipY", false);
+const keys = new Set();
+const prevButtons = {};
+
+// ---------------------------------------------------------------- input
+addEventListener("keydown", e => {
+  if (e.target.tagName === "INPUT" || e.target.tagName === "SELECT") return;
+  const k = e.key.toLowerCase();
+  if (!e.repeat) {
+    if (k === " ") { grip = !grip; e.preventDefault(); }
+    else if (k === "g") event({ type: "filter" });
+    else if (k === "1") event({ type: "reset", init: "above_closed" });
+    else if (k === "2") event({ type: "reset", init: "above_open" });
+    else if (k === "3") event({ type: "reset", init: "free" });
+    else if (k === "p") event({ type: "pause" });
+    else if (k === "i") event({ type: "imag" });
+  }
+  keys.add(k);
+});
+addEventListener("keyup", e => keys.delete(e.key.toLowerCase()));
+addEventListener("blur", () => keys.clear());
+
+const dz = v => Math.abs(v) < 0.15 ? 0 : (v - Math.sign(v) * 0.15) / 0.85;  // stick dead zone
+
+function readInput() {
+  let mx = 0, my = 0, mz = 0, yaw = 0;
+  const kb = (a, b) => (keys.has(a) ? 1 : 0) - (keys.has(b) ? 1 : 0);
+  mx += kb("d", "a"); my += kb("w", "s"); mz += kb("r", "f"); yaw += kb("q", "e");
+  const pads = navigator.getGamepads ? [...navigator.getGamepads()].filter(Boolean) : [];
+  const gp = pads[0];
+  $("pad").textContent = gp ? "gamepad: " + gp.id.slice(0, 40) : "no gamepad: press any button on it, or use the keyboard";
+  $("pad").className = "pad" + (gp ? " ok" : "");
+  if (gp) {
+    mx += dz(gp.axes[0] || 0); my -= dz(gp.axes[1] || 0);
+    mz -= dz(gp.axes[3] || 0); yaw -= dz(gp.axes[2] || 0);
+    // R2 (button 7) is analog on most pads: count it as pressed past half travel
+    const pressed = i => gp.buttons[i] && (gp.buttons[i].pressed || gp.buttons[i].value > 0.5);
+    const edge = i => { const p = pressed(i), was = prevButtons[i]; prevButtons[i] = p; return p && !was; };
+    if (edge(7)) grip = !grip;
+    if (edge(1)) event({ type: "filter" });
+    if (edge(2)) event({ type: "reset", init: "above_closed" });
+    if (edge(3)) event({ type: "reset", init: "above_open" });
+    if (edge(9)) event({ type: "reset", init: "free" });
+    if (edge(8)) event({ type: "pause" });
+  }
+  const c = v => Math.max(-1, Math.min(1, v));
+  if (flipX) mx = -mx;
+  if (flipY) my = -my;
+  return [c(mx), c(my), c(mz), c(yaw)];
+}
+
+setInterval(() => post("/cmd", { move: readInput(), grip, speed }), 50);  // 20 Hz, like the sim
+
+// ---------------------------------------------------------------- controls
+$("filterbtn").onclick = () => event({ type: "filter" });
+$("mode").onchange = e => event({ type: "mode", mode: e.target.value });
+$("alpha").oninput = e => { $("alphav").textContent = (+e.target.value).toFixed(2); };
+$("alpha").onchange = e => event({ type: "alpha", value: +e.target.value });
+$("speed").oninput = e => { speed = +e.target.value; $("speedv").textContent = speed.toFixed(2); };
+$("pause").onclick = () => event({ type: "pause" });
+$("imagon").onchange = e => event({ type: "imag", on: e.target.checked });
+$("imagmode").onchange = e => event({ type: "imag_mode", mode: e.target.value });
+$("flipx").checked = flipX; $("flipy").checked = flipY;
+$("flipx").onchange = e => { flipX = e.target.checked; save("teleop.flipX", flipX); };
+$("flipy").onchange = e => { flipY = e.target.checked; save("teleop.flipY", flipY); };
+document.querySelectorAll("[data-init]").forEach(b => b.onclick = () => event({ type: "reset", init: b.dataset.init }));
+
+// ---------------------------------------------------------------- display
+const fmt = (v, d = 3) => v == null ? "–" : (v >= 0 ? "+" : "") + v.toFixed(d);
+
+function fitCanvas(cv) {
+  if (!cv.dataset.h) cv.dataset.h = cv.getAttribute("height");  // CSS height; the attribute becomes device pixels below
+  const r = devicePixelRatio || 1, w = cv.clientWidth, h = +cv.dataset.h;
+  if (cv.width !== Math.round(w * r) || cv.height !== Math.round(h * r)) { cv.width = Math.round(w * r); cv.height = Math.round(h * r); cv.style.height = h + "px"; }
+  const g = cv.getContext("2d"); g.setTransform(r, 0, 0, r, 0, 0); return [g, w, h];
+}
+const css = n => getComputedStyle(document.documentElement).getPropertyValue(n).trim();
+
+function drawPlot(hist) {
+  const [g, w, h] = fitCanvas($("plot"));
+  g.clearRect(0, 0, w, h);
+  const N = 200, H = hist.slice(-N), padL = 34, padR = 8, padT = 8, padB = 18;
+  const X = i => padL + (w - padL - padR) * i / (N - 1);
+  const lo = -1.05, hi = 1.05, Y = v => padT + (h - padT - padB) * (hi - v) / (hi - lo);
+  g.font = "11px system-ui"; g.fillStyle = css("--muted"); g.strokeStyle = css("--line"); g.lineWidth = 1;
+  for (const v of [-1, -0.5, 0, 0.5, 1]) {
+    g.beginPath(); g.moveTo(padL, Y(v)); g.lineTo(w - padR, Y(v)); g.stroke();
+    g.fillText(v.toFixed(1), 2, Y(v) + 4);
+  }
+  const bw = (w - padL - padR) / (N - 1);
+  H.forEach((r, i) => {
+    if (r.on && r.interv) { g.fillStyle = css("--interv"); g.fillRect(X(i) - bw / 2, padT, bw + 0.5, h - padT - padB); }
+    else if (!r.on && r.would) { g.fillStyle = css("--would"); g.fillRect(X(i) - bw / 2, padT, bw + 0.5, h - padT - padB); }
+  });
+  const sp = H.findIndex(r => r.spill);
+  if (sp >= 0) { g.strokeStyle = css("--warn"); g.lineWidth = 2; g.beginPath(); g.moveTo(X(sp), padT); g.lineTo(X(sp), h - padB); g.stroke();
+                 g.fillStyle = css("--warn"); g.fillText("spill", X(sp) + 4, padT + 11); }
+  const line = (key, color, dash, f = v => v) => {
+    g.strokeStyle = color; g.lineWidth = 2; g.setLineDash(dash); g.beginPath(); let on = false;
+    H.forEach((r, i) => { const v = r[key]; if (v == null) { on = false; return; }
+      const y = Y(Math.max(lo, Math.min(hi, f(v)))); on ? g.lineTo(X(i), y) : g.moveTo(X(i), y); on = true; });
+    g.stroke(); g.setLineDash([]);
+  };
+  line("margin", css("--margin"), [], v => Math.tanh(v / 3));
+  line("bound", css("--bound"), [5, 4]);
+  line("q", css("--q"), []);
+  line("v", css("--v"), []);
+  if (H.length) { g.fillStyle = css("--muted"); g.fillText("step " + H[H.length - 1].t, w - padR - 60, h - 4); }
+}
+
+function drawAction(s) {
+  const [g, w, h] = fitCanvas($("act"));
+  g.clearRect(0, 0, w, h);
+  const R = Math.min(h / 2 - 8, (w - 40) / 2 - 4), cx = R + 4, cy = h / 2;
+  g.strokeStyle = css("--line"); g.lineWidth = 1;
+  g.beginPath(); g.arc(cx, cy, R, 0, 2 * Math.PI); g.stroke();
+  g.beginPath(); g.moveTo(cx - R, cy); g.lineTo(cx + R, cy); g.moveTo(cx, cy - R); g.lineTo(cx, cy + R); g.stroke();
+  const arrow = (v, color) => {
+    if (!v) return; const x = cx + R * v[0], y = cy - R * v[1];
+    g.strokeStyle = color; g.fillStyle = color; g.lineWidth = 3; g.beginPath(); g.moveTo(cx, cy); g.lineTo(x, y); g.stroke();
+    g.beginPath(); g.arc(x, y, 4, 0, 2 * Math.PI); g.fill();
+  };
+  arrow(s.nom_cam, css("--q")); arrow(s.exec_cam, css("--v"));
+  const bar = (v, color, x) => {
+    if (!v) return; g.fillStyle = color; const y = cy - R * v[2];
+    g.fillRect(x, Math.min(cy, y), 12, Math.abs(y - cy) || 1);
+  };
+  g.strokeStyle = css("--line"); g.strokeRect(w - 32, cy - R, 30, 2 * R);
+  g.beginPath(); g.moveTo(w - 32, cy); g.lineTo(w - 2, cy); g.stroke();
+  bar(s.nom_cam, css("--q"), w - 29); bar(s.exec_cam, css("--v"), w - 16);
+  g.fillStyle = css("--muted"); g.font = "10px system-ui"; g.fillText("fwd", cx - 8, 9); g.fillText("z", w - 20, h - 1);
+}
+
+async function poll() {
+  try {
+    const r = await fetch("/state"); state = await r.json();
+    const s = state.status || {};
+    const fb = $("filterbtn"); fb.className = "filterbtn " + (state.filter_on ? "on" : "off");
+    fb.textContent = state.filter_on ? "FILTER ON" : "FILTER OFF";
+    if (document.activeElement !== $("mode")) $("mode").value = state.mode;
+    if (document.activeElement !== $("alpha")) { $("alpha").value = state.alpha; $("alphav").textContent = state.alpha.toFixed(2); }
+    $("sub").textContent = `world model ${state.wm} · ${state.mode === "cbf" ? "CBF α " + state.alpha.toFixed(2) + ", ε " + state.eps : "least restrictive, ε " + state.lr_eps}`;
+    $("scene").textContent = `scene: ${state.init_label} · seed ${state.seed}`;
+    $("banner").className = "banner" + (s.spill ? " show" : "");
+    $("pausebadge").className = "pausebadge" + (state.paused ? " show" : "");
+    const il = $("ilight");
+    if (state.filter_on) { il.className = "light" + (s.interv ? " hot" : ""); $("itext").textContent = s.interv ? (s.fallback ? "π_safe" : "intervening") : "passing"; }
+    else { il.className = "light" + (s.would ? " warm" : ""); $("itext").textContent = s.would ? "off (would act)" : "off"; }
+    $("sv").textContent = fmt(s.v); $("sq").textContent = fmt(s.q); $("sb").textContent = fmt(s.bound); $("sm").textContent = fmt(s.margin, 2);
+    $("sg").textContent = s.a_nom ? (s.grip_nom ? "closed" : "open") + (s.grip_nom === s.grip_exec ? "" : (s.grip_exec ? " → closed" : " → open")) : (state.grip_cmd ? "closed" : "open");
+    $("sbag").textContent = s.bag_up == null ? "–" : (100 * s.bag_up).toFixed(1) + " cm";
+    $("sy").textContent = s.tcp_bag_y == null ? "–" : (100 * s.tcp_bag_y).toFixed(1) + " cm " + (s.tcp_bag_y >= 0 ? "closed" : "open");
+    $("ssp").textContent = s.n_spilled == null ? "–" : s.n_spilled;
+    $("st").textContent = s.t == null ? "–" : `${s.t} · ${s.filt_ms.toFixed(0)} ms`;
+    $("err").textContent = [s.error, ...(s.escapes || []).map(e => "wall escape recorded, " + e)].filter(Boolean).join("\n");
+    const im = state.imag || {};
+    $("imagcard").style.display = state.imag_available ? "" : "none";
+    $("imagon").checked = state.imag_on;
+    if (document.activeElement !== $("imagmode")) $("imagmode").value = state.imag_mode;
+    $("imaginfo").textContent = im.ms != null ? `${state.imag_h} steps · ${im.ms.toFixed(0)} ms per preview` : "";
+    if (im.error) $("imagsum").innerHTML = `<span style="color:var(--warn)">${im.error}</span>`;
+    else if (im.min_l != null) {
+      const who = im.mode === "safe" ? "Following π_safe" : "Holding your command";
+      $("imagsum").innerHTML = im.first_neg != null
+        ? `${who}, the model <b style="color:var(--warn)">predicts a spill at t+${im.first_neg}</b> (min l ${fmt(im.min_l, 2)}, min V ${fmt(im.min_v, 2)})`
+        : `${who}, the model predicts <b style="color:var(--on)">no spill</b> in the next ${state.imag_h} steps (min l ${fmt(im.min_l, 2)}, min V ${fmt(im.min_v, 2)})`;
+    }
+    if (state.reset_count !== lastReset) { lastReset = state.reset_count; grip = state.grip_cmd; }
+    drawPlot(state.history || []); drawAction(s);
+  } catch (e) { $("sub").textContent = "server not reachable"; }
+  setTimeout(poll, 100);
+}
+// ---------------------------------------------------------------- fit to the window
+function fit() {
+  $("plot").dataset.h = Math.round(Math.max(90, Math.min(190, innerHeight * 0.2)));  // applied by fitCanvas (only on change)
+  const m = document.querySelector("main"); m.style.zoom = 1;
+  const over = document.documentElement.scrollHeight / innerHeight;
+  if (over > 1.001 && innerWidth > 900) m.style.zoom = Math.max(0.6, 1 / over).toFixed(3);
+}
+addEventListener("resize", fit);
+$("imag").addEventListener("load", fit, { once: true });
+setTimeout(fit, 300); setInterval(fit, 2000);
+poll();
+</script>
+</body>
+</html>

@@ -27,3 +27,11 @@ register(
     max_episode_steps=64,
     reward_threshold=1e8,
 )
+
+
+register(
+    id="franka-dino-wm",
+    entry_point="PyHJ.reach_rl_gym_envs.franka-dino-wm-dp:Franka_DinoWM_DP_Env",
+    max_episode_steps=64,
+    reward_threshold=1e8,
+)

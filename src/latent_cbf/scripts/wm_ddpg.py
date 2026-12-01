@@ -90,8 +90,49 @@ def setup_franka(config):
     return gymnasium.make(config.task, params=params), params
 
 
+def setup_franka_dino(config):
+    """Franka Skittles with the DINO-WM (scripts/dino_wm_train.py): reset windows read lazily from the training
+    trajectories, margin rewards tanh(l / scale) with scale = median |l| over real training frames."""
+    import json
+    import h5py
+    from franka_skittles.dino_wm import load_dino_wm, make_encoder
+    from franka_skittles.diffusion_policy import FrankaDiffusionPolicy
+    from franka_skittles.dreamer_data import ActionNormalizer, find_files, _traj_refs
+
+    run = Path(config.dino_wm)
+    wm, scale = load_dino_wm(run, config.device)
+    normalizer = ActionNormalizer.load(run / "action_norm.json")
+    enc = make_encoder(wm, config.device)
+    refs = _traj_refs(find_files(config.dataset_dirs))
+    if getattr(config, "episode_keep", None):  # manifest paths are relative to src/latent_cbf (dino3_wm_train.py's cwd)
+        import os
+        base = Path(__file__).resolve().parents[1]
+        want = {(os.path.realpath(base / p), k) for p, k in json.load(open(config.episode_keep))["keep"]}
+        refs = [(p, k) for p, k in refs if (os.path.realpath(p), k) in want]
+        print(f"episode manifest {config.episode_keep}: {len(refs)} reset trajectories", flush=True)
+    if scale is None:
+        rng = np.random.default_rng(0); ls = []
+        for i in rng.choice(len(refs), 200, replace=False):
+            p, k = refs[i]
+            with h5py.File(p, "r") as f:
+                g = f["trajectories"][k]; ts = np.sort(rng.choice(g["observations"].shape[0], 25, replace=False))
+                with torch.no_grad():
+                    tok = enc(g[enc.h5_keys[0]][ts], g[enc.h5_keys[1]][ts])
+                    prop = wm.norm_prop(torch.as_tensor(g["states"][ts], device=config.device, dtype=torch.float32))
+                    ls.append(wm.margin(tok, prop).abs().cpu().numpy())
+        scale = float(np.median(np.concatenate(ls)))
+        json.dump(dict(scale=scale, note="median |l| over 5000 random real training frames"), open(run / "margin_scale.json", "w"))
+    print(f"DINO-WM {run}: margin scale {scale:.3f}, {len(refs)} reset trajectories")
+    config.num_actions = len(normalizer.mean)
+    dp = FrankaDiffusionPolicy(config.dp_run_dir, device=config.device) if config.dp_prob > 0 else None
+    params = [wm, enc, refs, config, dp, normalizer, scale]
+    return gymnasium.make(config.task, params=params), params
+
+
 def main(exp_config, config):
-    if config.task == "franka-wm":
+    if config.task == "franka-dino-wm":
+        env, env_params = setup_franka_dino(config)
+    elif config.task == "franka-wm":
         env, env_params = setup_franka(config)
     else:
         env, env_params = setup_dubins(exp_config, config)
@@ -278,12 +319,22 @@ if __name__ == "__main__":
     parser.add_argument("--task", choices=["dubins", "franka"], default="dubins")
     # franka only
     parser.add_argument("--rssm-ckpt", type=str, default=str(DREAMER_DIR / "franka" / "rssm_ckpt_15999.pt"))
+    parser.add_argument("--dino-wm", type=str, default=None, help="dino_wm_train.py run dir: use the DINO-WM instead of Dreamer")
     parser.add_argument("--dp-run-dir", type=str, default=str(DIFFUSION_DIR / "franka_il"))
     parser.add_argument("--dataset-dirs", nargs="+", default=[str(TRAJS_DIR / "franka_skittles_wm")])
     parser.add_argument("--dp-prob", type=float, default=0.5, help="Fraction of imagined episodes replaying the nominal chunk")
+    parser.add_argument("--episode-keep", type=str, default=None,
+                        help="json manifest {'keep': [[path, key], ...]}: start imagined episodes from these trajectories only")
+    parser.add_argument("--margin-scale", type=float, default=1.0,
+                        help="Dreamer (franka-wm) only: HJ reward tanh(l / scale) (paper: 1; < 1 sharpens small margins)")
     parser.add_argument("--imag-len", type=int, default=8, help="Imagined steps per episode (paper: T = 8)")
+    parser.add_argument("--binarize-gripper", action="store_true",
+                        help="Round the actor's gripper output to +-1 before the world model imagines it (as executed)")
     parser.add_argument("--epochs", type=int, default=None, help="Default: DreamerConfig.total_episodes")
     parser.add_argument("--step-per-epoch", type=int, default=None)
+    parser.add_argument("--gamma", type=float, default=None, help="Default: DreamerConfig.gamma_pyhj (paper: 0.995)")
+    parser.add_argument("--critic-lr", type=float, default=None, help="paper: 3e-4")
+    parser.add_argument("--buffer-size", type=int, default=None, help="paper: 100000")
     parser.add_argument("--logdir", type=str, default=None, help="franka default: the rssm checkpoint's directory")
     args = parser.parse_args()
     config = DreamerConfig()
@@ -292,15 +343,26 @@ if __name__ == "__main__":
         config.total_episodes = args.epochs
     if args.step_per_epoch is not None:
         config.step_per_epoch = args.step_per_epoch
+    if args.gamma is not None:
+        config.gamma_pyhj = args.gamma
+    if args.critic_lr is not None:
+        config.critic_lr = args.critic_lr
+    if args.buffer_size is not None:
+        config.buffer_size = args.buffer_size
     if args.task == "franka":
         exp_config = None
-        config.task = "franka-wm"
+        config.task = "franka-dino-wm" if args.dino_wm else "franka-wm"
         config.rssm_ckpt_path = args.rssm_ckpt
-        config.logdir = args.logdir or str(Path(args.rssm_ckpt).parent)  # policies go to <logdir>/PyHJ/{gp,nogp}
+        config.dino_wm = args.dino_wm
+        # policies go to <logdir>/PyHJ/{gp,nogp}; default: the world model's directory
+        config.logdir = args.logdir or (args.dino_wm or str(Path(args.rssm_ckpt).parent))
         config.dp_run_dir = args.dp_run_dir
         config.dataset_dirs = args.dataset_dirs
+        config.episode_keep = args.episode_keep
         config.dp_prob = args.dp_prob
         config.imag_episode_len = args.imag_len
+        config.binarize_gripper = args.binarize_gripper
+        config.margin_scale = args.margin_scale
     else:
         exp_config = get_diffusion_config()
         config.size = exp_config.environment.image_size
