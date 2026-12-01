@@ -1,0 +1,265 @@
+"""
+Train the paper-layout DINO-WM (franka_skittles/dino_wm.py: DinoWM3, Dino3Encoder) on Franka Skittles trajectories,
+following Nakamura et al. 2025 (App. 9.2, Table 6): frozen DINOv3 ViT-S+/16 patch tokens precomputed offline (no
+augmentation), 1-step teacher-forced prediction over windows of hist + 1 = 4 frames, predictor lr 5e-5, action
+encoder lr 5e-4, batch 16, 100k iterations. Then the margin head (mean-pooled latent, 2-layer MLP with LayerNorm) is
+trained on the real frames' pooled features with the WGAN-GP + sign loss (paper hardware weights by default).
+
+DINOv3 tokens (256 x 768 fp16 = 393 KB per frame) don't fit in RAM for all frames, so they are written once to a
+.npy memmap under --cache-dir (keep it on a local disk, not NFS), with the per-frame mean token (for the margin head),
+proprio, actions and failure labels next to it.
+
+  cd src/latent_cbf && ../../.venv/bin/python scripts/dino3_wm_train.py --out ../../data/dino_wm/run5 \
+      --train-dirs ../../data/trajs/franka_paper/train --val-dirs ../../data/trajs/franka_paper/test
+"""
+import argparse, hashlib, json, pathlib, sys, time
+
+import h5py
+import numpy as np
+import torch
+import torch.nn.functional as F
+from tqdm import tqdm
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
+from franka_skittles.dino_wm import Dino3Encoder, DinoWM3, margin_loss
+from franka_skittles.dreamer_data import ActionNormalizer, find_files, _traj_refs
+
+
+def encode_cached(dirs, enc, norm, cache_dir: pathlib.Path, chunk=256):
+    """Encode all trajectories under `dirs` into a memmap cache (reused if the file list matches)."""
+    refs = _traj_refs(find_files(dirs))
+    fk, wk = enc.h5_keys
+    key = hashlib.md5(json.dumps([[str(p), k] for p, k in refs] + ([fk] if fk != "observations" else [])).encode()).hexdigest()[:12]
+    d = cache_dir / key
+    if (d / "done").exists():
+        print(f"token cache hit {d} ({len(refs)} trajectories)", flush=True)
+    else:
+        d.mkdir(parents=True, exist_ok=True)
+        lens = []
+        for p, k in refs:
+            with h5py.File(p, "r") as f:
+                lens.append(f["trajectories"][k][fk].shape[0])
+        n = int(sum(lens))
+        tok = np.lib.format.open_memmap(d / "tok.npy", "w+", np.float16, (n, *enc.tok_shape))
+        mean = np.zeros((n, enc.tok_shape[1]), np.float32)
+        prop = np.zeros((n, 8), np.float32); act = np.zeros((n, 7), np.float32); fail = np.zeros(n, bool)
+        eps, i = [], 0
+        for (p, k), L in zip(tqdm(refs, desc=f"encoding {len(refs)} trajectories -> {d}", ncols=0), lens):
+            with h5py.File(p, "r") as f:
+                g = f["trajectories"][k]
+                front, wrist = g[fk][:], g[wk][:]
+                prop[i:i + L] = g["states"][:]
+                act[i:i + L - 1] = norm.normalize(g["actions"][:])  # action taken AT frame t (last frame: none)
+                fail[i + 1:i + L] = g["failures"][:] > 0.5          # failures[t] follows action t -> frame t+1
+            for j in range(0, L, chunk):
+                t = enc(front[j:j + chunk], wrist[j:j + chunk])
+                tok[i + j:i + min(j + chunk, L)] = t.cpu().numpy()
+                mean[i + j:i + min(j + chunk, L)] = t.float().mean(1).cpu().numpy()
+            eps.append((i, L)); i += L
+        tok.flush(); del tok
+        np.savez(d / "meta.npz", mean=mean, prop=prop, act=act, fail=fail, eps=np.array(eps))
+        json.dump([[str(p), k] for p, k in refs], open(d / "refs.json", "w"))
+        (d / "done").touch()
+    m = np.load(d / "meta.npz")
+    return dict(tok=np.load(d / "tok.npy", mmap_mode="r"), mean=m["mean"], prop=m["prop"], act=m["act"],
+                fail=m["fail"], eps=[tuple(e) for e in m["eps"]], refs=[p for p, _ in json.load(open(d / "refs.json"))],
+                keys=[k for _, k in json.load(open(d / "refs.json"))])
+
+
+def keep_episodes(data, manifest):
+    """Restrict a cached dataset to the episodes listed in manifest["keep"] ([path, key] pairs, paths normalised).
+    The cache itself is unchanged; dropped episodes' frames are marked in data["dropped"]."""
+    import os
+    want = {(os.path.normpath(p), k) for p, k in json.load(open(manifest))["keep"]}
+    dropped = np.ones(len(data["fail"]), bool); eps, refs, keys = [], [], []
+    for (s0, L), p, k in zip(data["eps"], data["refs"], data["keys"]):
+        if (os.path.normpath(p), k) in want:
+            eps.append((s0, L)); refs.append(p); keys.append(k); dropped[s0:s0 + L] = False
+    return dict(data, eps=eps, refs=refs, keys=keys, dropped=dropped)
+
+
+class Windows(torch.utils.data.Dataset):
+    def __init__(self, data, W):
+        self.d, self.W = data, W
+        self.starts = np.array([s + t for s, L in data["eps"] for t in range(L - W + 1)])
+
+    def __len__(self):
+        return len(self.starts)
+
+    def __getitem__(self, i):
+        s = self.starts[i]; sl = slice(s, s + self.W)
+        return (torch.from_numpy(np.array(self.d["tok"][sl])), torch.from_numpy(self.d["prop"][sl]),
+                torch.from_numpy(self.d["act"][sl]))
+
+
+def loader(data, W, batch, workers, steps=None):
+    ds = Windows(data, W)
+    sampler = torch.utils.data.RandomSampler(ds, replacement=True, num_samples=(steps or 1) * batch)
+    return torch.utils.data.DataLoader(ds, batch, sampler=sampler, num_workers=workers, pin_memory=True,
+                                       drop_last=True, persistent_workers=workers > 0, prefetch_factor=4 if workers else None)
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--out", type=pathlib.Path, required=True)
+    ap.add_argument("--train-dirs", nargs="+", required=True)
+    ap.add_argument("--val-dirs", nargs="+", required=True)
+    ap.add_argument("--action-norm", default="../../data/dreamer/franka_v2/action_norm.json")
+    ap.add_argument("--cache-dir", type=pathlib.Path, default=pathlib.Path("/tmp/lwoudstr_dino3_cache"))
+    ap.add_argument("--steps", type=int, default=100000)
+    ap.add_argument("--batch", type=int, default=16)
+    ap.add_argument("--lr", type=float, default=5e-5, help="predictor lr (paper: 5e-5)")
+    ap.add_argument("--act-lr", type=float, default=5e-4, help="action encoder lr (paper: 5e-4)")
+    ap.add_argument("--depth", type=int, default=6)
+    ap.add_argument("--workers", type=int, default=6)
+    ap.add_argument("--eval-every", type=int, default=5000)
+    ap.add_argument("--margin-steps", type=int, default=15000)
+    ap.add_argument("--margin-lr", type=float, default=1e-4)
+    ap.add_argument("--margin-batch", type=int, default=256)
+    ap.add_argument("--margin-weights", type=float, nargs=4, default=[0.2, 100.0, 10.0, 0.02],
+                    metavar=("ZS", "SIGN", "GP", "BETA"))
+    ap.add_argument("--margin-std", action="store_true", help="standardise the margin head's pooled latent per dim")
+    ap.add_argument("--margin-head", choices=["mean", "attn", "patchmin"], default="mean",
+                    help="mean: paper (avg-pooled latent); attn: learned-query attention pooling; patchmin: per-patch "
+                         "scores, smooth min (both see single-patch evidence, e.g. one spilled candy)")
+    ap.add_argument("--margin-val-frames", type=int, default=4096)
+    ap.add_argument("--img-src", type=int, default=128, help="stored frame size the encoder reads (256: native renders)")
+    ap.add_argument("--margin-only", action="store_true", help="load --out/dino_wm.pt and only (re)train the margin head")
+    ap.add_argument("--margin-exclude", nargs="+", default=[],
+                    help="train the margin head without the trajectories whose file path contains any of these strings "
+                         "(e.g. drop_regrasp filter_cbf branch_); the world model's data / cache are unchanged")
+    ap.add_argument("--episode-keep", type=pathlib.Path, default=None,
+                    help="json manifest {'keep': [[path, key], ...]}: train / validate the world model AND the margin on "
+                         "these episodes only (the token cache is still built over all of --train-dirs / --val-dirs)")
+    a = ap.parse_args()
+    a.out.mkdir(parents=True, exist_ok=True)
+    a.arch, a.margin_pool = "dino3", a.margin_head
+    json.dump({k: str(v) for k, v in vars(a).items()}, open(a.out / "args.json", "w"), indent=1)
+    dev = "cuda"
+    torch.manual_seed(0); np.random.seed(0)
+    norm = ActionNormalizer.load(a.action_norm); norm.save(a.out / "action_norm.json")
+    enc = Dino3Encoder(dev, src_size=a.img_src)
+    tr = encode_cached(a.train_dirs, enc, norm, a.cache_dir); va = encode_cached(a.val_dirs, enc, norm, a.cache_dir)
+    del enc; torch.cuda.empty_cache()
+    if a.episode_keep:
+        tr, va = keep_episodes(tr, a.episode_keep), keep_episodes(va, a.episode_keep)
+        print(f"episode manifest {a.episode_keep}: train {len(tr['eps'])} episodes ({(~tr['dropped']).sum()} frames), "
+              f"val {len(va['eps'])} episodes", flush=True)
+    print(f"train frames {len(tr['fail'])} ({tr['fail'].mean():.1%} failure), val frames {len(va['fail'])}", flush=True)
+
+    wm = DinoWM3(depth=a.depth, margin_std=a.margin_std, margin_head=a.margin_head).to(dev)
+    ck_path = a.out / "dino_wm.pt"
+    log = open(a.out / "log.jsonl", "a")
+    save = lambda step: torch.save(dict(model=wm.state_dict(), args=vars(a), step=step), ck_path)
+    H = wm.hist
+    if a.margin_only:
+        sd = {k: v for k, v in torch.load(ck_path, map_location=dev, weights_only=False)["model"].items()
+              if not k.startswith("margin.")}  # fresh margin head
+        missing, unexpected = wm.load_state_dict(sd, strict=False)
+        assert not unexpected and all(k.startswith("margin.") for k in missing), (missing, unexpected)
+    else:
+        kp = tr["prop"][~tr["dropped"]] if "dropped" in tr else tr["prop"]
+        wm.prop_mean.copy_(torch.from_numpy(kp.mean(0))); wm.prop_std.copy_(torch.from_numpy(kp.std(0) + 1e-6))
+        act_params = list(wm.act_enc.parameters())
+        dyn_params = [p for n, p in wm.named_parameters() if not n.startswith(("margin.", "act_enc."))]
+        opt = torch.optim.AdamW([dict(params=dyn_params, lr=a.lr), dict(params=act_params, lr=a.act_lr)], weight_decay=0.01)
+        warm = 1000
+        sched = torch.optim.lr_scheduler.LambdaLR(opt, lambda s: min(1.0, (s + 1) / warm))
+        print(f"predictor params {sum(p.numel() for p in dyn_params + act_params) / 1e6:.1f}M", flush=True)
+        dl = iter(loader(tr, H + 1, a.batch, a.workers, a.steps))
+        t0 = time.time()
+        for step in range(1, a.steps + 1):
+            wm.train()
+            tok, prop, act = (x.to(dev, non_blocking=True) for x in next(dl))
+            p = wm.norm_prop(prop)
+            with torch.autocast("cuda", dtype=torch.bfloat16):
+                pt, pp = wm(tok[:, :H], p[:, :H], act[:, :H])  # teacher forced: frames 1..H
+                l_tok = F.mse_loss(pt.float(), tok[:, 1:].float()); l_prop = F.mse_loss(pp.float(), p[:, 1:])
+                loss = l_tok + 0.1 * l_prop
+            opt.zero_grad(set_to_none=True); loss.backward()
+            torch.nn.utils.clip_grad_norm_(dyn_params + act_params, 1.0); opt.step(); sched.step()
+            if step % 100 == 0:
+                rec = dict(step=step, tf_tok=l_tok.item(), tf_prop=l_prop.item(), sec=time.time() - t0)
+                log.write(json.dumps(rec) + "\n"); log.flush()
+                if step % 1000 == 0:
+                    print(" ".join(f"{k} {v:.4g}" if isinstance(v, float) else f"{k} {v}" for k, v in rec.items()), flush=True)
+            if step % a.eval_every == 0 or step == a.steps:
+                wm.eval(); K = 4
+                vdl = loader(va, H + K, 16, 0, 10)
+                vs = []
+                with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16):
+                    for tok, prop, act in vdl:
+                        tok, prop, act = tok.to(dev), prop.to(dev), act.to(dev); p = wm.norm_prop(prop)
+                        pt, pp = wm(tok[:, :H], p[:, :H], act[:, :H])
+                        rt, rp = wm.rollout(tok[:, :H], p[:, :H], act[:, :H], act[:, H:H + K - 1])
+                        vs.append([F.mse_loss(pt.float(), tok[:, 1:H + 1].float()).item(), F.mse_loss(pp.float(), p[:, 1:H + 1]).item(),
+                                   F.mse_loss(rt.float(), tok[:, H:].float()).item(), F.mse_loss(rp.float(), p[:, H:]).item()])
+                v = np.mean(vs, 0)
+                rec = dict(step=step, val_tf_tok=v[0], val_tf_prop=v[1], val_ol4_tok=v[2], val_ol4_prop=v[3])
+                print("VAL", " ".join(f"{k} {x:.4g}" if isinstance(x, float) else f"{k} {x}" for k, x in rec.items()), flush=True)
+                log.write(json.dumps(rec) + "\n"); log.flush()
+                save(step)
+
+    # margin head on the real frames' mean-pooled tokens (precomputed) + proprio
+    zs_w, sign_w, gp_w, beta = a.margin_weights
+    mopt = torch.optim.AdamW(wm.margin.parameters(), a.margin_lr, weight_decay=0.01)
+    keep = ~tr["dropped"] if "dropped" in tr else np.ones(len(tr["fail"]), bool)
+    for (s0, L), p in zip(tr["eps"], tr["refs"]):
+        if any(x in p for x in a.margin_exclude):
+            keep[s0:s0 + L] = False
+    fr_safe, fr_fail = np.flatnonzero(~tr["fail"] & keep), np.flatnonzero(tr["fail"] & keep)
+    if a.margin_exclude:
+        print(f"margin data: excluding {a.margin_exclude} -> {keep.sum()} of {len(keep)} train frames "
+              f"({len(fr_fail)} failure)", flush=True)
+    tm, tp, tf = (torch.from_numpy(tr[k]).to(dev) for k in ("mean", "prop", "fail"))
+    vm, vp, vf = (torch.from_numpy(va[k]).to(dev) for k in ("mean", "prop", "fail"))
+    if a.margin_std:
+        km = torch.from_numpy(keep).to(dev)
+        wm.margin.feat_mean.copy_(tm[km].float().mean(0)); wm.margin.feat_std.copy_(tm[km].float().std(0) + 1e-6)
+    full = a.margin_head != "mean"  # heads that need every patch token (read from the memmap cache)
+    if full:
+        if a.margin_head == "patchmin":  # per-dim token stats over all patches of 2000 random frames
+            smp = torch.from_numpy(np.array(tr["tok"][np.sort(np.random.choice(np.flatnonzero(keep), 2000, False))])).to(dev).float()
+            wm.margin.feat_mean.copy_(smp.mean((0, 1))); wm.margin.feat_std.copy_(smp.std((0, 1)) + 1e-6); del smp
+        vpool = np.flatnonzero(~va["dropped"]) if "dropped" in va else np.arange(len(va["fail"]))
+        vi = np.sort(np.random.RandomState(0).choice(vpool, min(a.margin_val_frames, len(vpool)), False))
+        vtok = torch.from_numpy(np.array(va["tok"][vi])).to(dev)
+        vp, vf = vp[vi], vf[vi]
+
+        class _Batches(torch.utils.data.IterableDataset):
+            def __iter__(self):
+                while True:
+                    mi = np.sort(np.concatenate([np.random.choice(fr_safe, a.margin_batch // 2),
+                                                 np.random.choice(fr_fail, a.margin_batch // 2)]))
+                    yield mi, torch.from_numpy(np.array(tr["tok"][mi]))
+        bit = iter(torch.utils.data.DataLoader(_Batches(), batch_size=None, num_workers=a.workers, prefetch_factor=2,
+                                               worker_init_fn=lambda w: np.random.seed(1000 + w)))
+    t0 = time.time()
+    for step in range(1, a.margin_steps + 1):
+        wm.train()
+        if full:
+            mi, mtok = next(bit); mi = mi.to(dev); mtok = mtok.to(dev, non_blocking=True)
+        else:
+            mi = torch.from_numpy(np.concatenate([np.random.choice(fr_safe, a.margin_batch // 2),
+                                                  np.random.choice(fr_fail, a.margin_batch // 2)])).to(dev)
+            mtok = tm[mi][:, None]
+        ml, mm = margin_loss(wm.margin, mtok, wm.norm_prop(tp[mi]), tf[mi], zs_w, sign_w, gp_w, beta)
+        mopt.zero_grad(set_to_none=True); ml.backward(); mopt.step()
+        if step % 500 == 0:
+            wm.eval()
+            with torch.no_grad():
+                if full:
+                    m = torch.cat([wm.margin(vtok[j:j + 256], wm.norm_prop(vp[j:j + 256])) for j in range(0, len(vtok), 256)])
+                else:
+                    m = wm.margin(vm[:, None], wm.norm_prop(vp))
+            bacc = 0.5 * ((m[~vf] > 0).float().mean() + (m[vf] <= 0).float().mean()).item()
+            rec = dict(margin_step=step, **mm, val_margin_bacc=bacc, val_l_safe_med=m[~vf].median().item(),
+                       val_l_fail_med=m[vf].median().item(), sec=time.time() - t0)
+            print(" ".join(f"{k} {v:.4g}" if isinstance(v, float) else f"{k} {v}" for k, v in rec.items()), flush=True)
+            log.write(json.dumps(rec) + "\n"); log.flush()
+    save(a.steps)
+    print("done", flush=True)
+
+
+if __name__ == "__main__":
+    main()

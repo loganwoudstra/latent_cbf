@@ -34,6 +34,7 @@ class Franka_WM_DP_Env(gym.Env):
         self.horizon = config.imag_episode_len
         self.dp_prob = config.dp_prob
         self.no_gp = config.no_gp
+        self.margin_scale = float(getattr(config, "margin_scale", 1.0) or 1.0)  # reward tanh(l / scale); paper: 1
 
     def set_wm(self, wm, past_data, config, dp, normalizer):
         self.device = config.device
@@ -85,4 +86,4 @@ class Franka_WM_DP_Env(gym.Env):
         with torch.no_grad():
             feat = self.wm.dynamics.get_feat(state)
             head = self.wm.heads["margin_nogp" if self.no_gp else "margin_gp"]
-            return np.array(torch.tanh(head(feat)).cpu().numpy()).squeeze()
+            return np.array(torch.tanh(head(feat) / self.margin_scale).cpu().numpy()).squeeze()

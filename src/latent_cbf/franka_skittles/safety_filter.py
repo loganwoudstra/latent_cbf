@@ -84,9 +84,23 @@ class FilterStats:
     fallback: bool = False  # cbf: no sample satisfied the constraint
     n_valid: int = -1
     override: float = 0.0  # ||a* - a_nom|| in world-model units
+    a_nom_env: Optional[np.ndarray] = None
+    a_safe_env: Optional[np.ndarray] = None  # pi_safe(z) in env units (for analysing where the filter pushes)
+
+
+def binarize_gripper(a: np.ndarray) -> np.ndarray:
+    """Round the gripper dim to the +-1 the env actually executes (world-model units keep the gripper at +-1)."""
+    a = np.array(a, np.float32, copy=True)
+    a[..., GRIPPER_DIM] = np.where(a[..., GRIPPER_DIM] > 0, 1.0, -1.0)
+    return a
 
 
 class LatentSafetyFilter:
+    # True: score a_nom, pi_safe and every CBF candidate with the gripper rounded to +-1, i.e. the action that is
+    # executed. False (original behaviour): candidates keep pi_safe's continuous gripper value, which the critic
+    # scores but the env rounds (e.g. -0.3 is scored as a slight opening and executed as fully open).
+    binarize_gripper = False
+
     def __init__(self, rssm_ckpt, hj_policy, mode: str = "cbf", alpha: float = 0.85, eps: float = 0.05,
                  n_interp: int = 400, image_size: int = 128, device: str = "cuda:0"):
         assert mode in ("none", "log", "lr", "cbf"), mode
@@ -140,10 +154,14 @@ class LatentSafetyFilter:
         """Filter one nominal env action; returns the env action to execute. Call observe() first."""
         a_nom = self.normalizer.normalize(a_nom_env)
         st = FilterStats()
+        st.a_nom_env = np.asarray(a_nom_env, np.float32)
         if self.mode == "none":
             a = a_nom
         else:
             a_safe = self._pi_safe()
+            st.a_safe_env = np.clip(self.normalizer.denormalize(a_safe), -1, 1).astype(np.float32)
+            if self.binarize_gripper:
+                a_nom, a_safe = binarize_gripper(a_nom), binarize_gripper(a_safe)
             q = self._q(np.stack([a_nom, a_safe]))
             st.q_nom, st.v = float(q[0]), float(q[1])
             if self.mode == "log":
@@ -157,6 +175,8 @@ class LatentSafetyFilter:
                     st.n_valid = -1
                 else:
                     samples = sample_actions(a_nom, a_safe, self.a_zero, self.n_interp)
+                    if self.binarize_gripper:
+                        samples = binarize_gripper(samples)
                     ok = self._q(samples) - self.eps >= self.alpha * (st.v - self.eps)
                     st.n_valid = int(ok.sum())
                     if st.n_valid:
@@ -177,6 +197,42 @@ class LatentSafetyFilter:
         # the world model is conditioned on the action actually executed
         self._prev_action = self.normalizer.normalize(a_env)
         return a_env.astype(np.float32)
+
+
+class DinoSafetyFilter(LatentSafetyFilter):
+    """Same filters (none / log / lr / cbf) on the DINO-WM latent: z_t = dino_wm.hj_obs of the current frame's DINOv2
+    tokens and the proprio at t and t-1. Like the Dreamer filter it never rolls the world model forward."""
+
+    def __init__(self, dino_wm_dir, hj_policy, mode: str = "cbf", alpha: float = 0.85, eps: float = 0.05,
+                 n_interp: int = 400, device: str = "cuda:0"):
+        from franka_skittles.dino_wm import hj_obs_dim, load_dino_wm, make_encoder
+        assert mode in ("none", "log", "lr", "cbf"), mode
+        self.mode, self.alpha, self.eps, self.n_interp, self.device = mode, alpha, eps, n_interp, device
+        self.normalizer = ActionNormalizer.load(Path(dino_wm_dir) / "action_norm.json")
+        act_dim = len(self.normalizer.mean)
+        self.wm, self.scale = load_dino_wm(dino_wm_dir, device)
+        self.enc = make_encoder(self.wm, device)
+        self.policy = load_hj_policy(hj_policy, hj_obs_dim(self.wm), act_dim, device) if mode != "none" else None
+        self.a_zero = self.normalizer.normalize(np.zeros(act_dim, np.float32))
+        self.reset()
+
+    def reset(self):
+        super().reset()
+        self._prev_prop, self._tok, self._prop = None, None, None
+
+    @torch.no_grad()
+    def observe(self, obs: Dict):
+        from franka_skittles.dino_wm import hj_obs
+        fk, wk = self.enc.obs_keys
+        self._tok = self.enc(obs[fk][None], obs[wk][None])
+        self._prop = self.wm.norm_prop(torch.as_tensor(np.asarray(obs["state"], np.float32), device=self.device))[None]
+        prev = self._prop if self._prev_prop is None else self._prev_prop
+        self.feat = hj_obs(self.wm, self._tok, self._prop, prev)
+        self._prev_prop = self._prop
+
+    def margin(self, head: str = None) -> float:
+        with torch.no_grad():
+            return float(self.wm.margin(self._tok, self._prop))
 
 
 class FilteredPolicy:

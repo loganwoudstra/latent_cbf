@@ -51,7 +51,7 @@ import numpy as np
 from configs.paths import TRAJS_DIR
 from franka_skittles.trajectory_io import EpisodeRecorder, write_episode, write_footer, write_header
 
-MODES = ("safe", "unsafe", "random")
+MODES = ("safe", "unsafe", "random", "probe", "random_actions", "drop_regrasp", "redirect")
 
 
 def parse_args(argv=None):
@@ -63,9 +63,10 @@ def parse_args(argv=None):
     p.add_argument("--out-dir", type=pathlib.Path, default=TRAJS_DIR / "franka_skittles")
     p.add_argument("--prefix", type=str, default="franka_skittles")
     p.add_argument("--image-size", type=int, default=128)
+    p.add_argument("--wm-image-size", type=int, default=0, help="also render + store both cameras at this size (world model)")
     # data mix
-    p.add_argument("--mode-probs", type=float, nargs=3, default=(0.4, 0.3, 0.3),
-                   metavar=("SAFE", "UNSAFE", "RANDOM"), help="Probability of each expert mode per episode")
+    p.add_argument("--mode-probs", type=float, nargs="+", default=(0.4, 0.3, 0.3, 0.0),
+                   metavar="P", help="Probability of each expert mode per episode: safe unsafe random [probe]")
     p.add_argument("--noise-levels", type=float, nargs="+", default=(0.0, 0.05, 0.1, 0.2),
                    help="Per-episode Gaussian action noise is drawn uniformly from these")
     p.add_argument("--perturb-prob", type=float, default=0.3,
@@ -82,21 +83,21 @@ def parse_args(argv=None):
     p.add_argument("--max-steps", type=int, default=200)
     p.add_argument("--compression", type=int, default=4, help="gzip level (0 = off)")
     args = p.parse_args(argv)
-    probs = np.asarray(args.mode_probs, float)
+    probs = np.asarray(list(args.mode_probs) + [0.0] * (len(MODES) - len(args.mode_probs)), float)
     assert np.all(probs >= 0) and probs.sum() > 0
     args.mode_probs = tuple(probs / probs.sum())
     return args
 
 
 def env_kwargs(args):
-    return dict(image_size=args.image_size, max_episode_steps=args.max_steps)
+    return dict(image_size=args.image_size, max_episode_steps=args.max_steps, wm_image_size=args.wm_image_size)
 
 
 def run_episode(env, expert_cls, args, episode_idx):
     """Roll out one episode. Returns a dict of arrays and attrs."""
     seed = args.seed * 1_000_000 + episode_idx
     rng = np.random.default_rng(seed)
-    mode = MODES[rng.choice(3, p=args.mode_probs)]
+    mode = MODES[rng.choice(len(MODES), p=args.mode_probs)]
     noise = float(rng.choice(args.noise_levels))
     expert = expert_cls(env, mode=mode, randomize=True, noise=noise, rng=rng)
 
@@ -123,7 +124,7 @@ def run_episode(env, expert_cls, args, episode_idx):
                 a[6] = rng.choice([-1.0, 1.0])
         obs, _, _, truncated, info = env.step(a)
         rec.add(a, obs, info, perturbed=t in burst_steps)
-        if expert.done:
+        if expert.done and mode != "random_actions":  # random_actions: run to --max-steps
             extra -= 1
         if truncated or extra <= 0:
             break
