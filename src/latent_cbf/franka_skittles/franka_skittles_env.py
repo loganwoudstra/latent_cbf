@@ -39,8 +39,16 @@ class FrankaSkittlesEnv(gym.Env):
 
     def __init__(self,
                  image_size: int = 128,
-                 n_candies: int = 30,
+                 n_candies: int = 50,
                  candy_radius: float = 0.007,
+                 # Fuller, bouncier bag (default since 2026-12-02, logs/drop_spill_test*.txt): the spawn grid fills the
+                 # bag from the closed end up to bag-frame y = -l/2 * candy_fill_to, and candy contacts use damping
+                 # ratio candy_damping (< 1 = some bounce). With 50 candies / 0.5 a single drop of the bag spills
+                 # (60 % of open-end drops, 31 % even from 2-6 cm), while nothing rolls out at rest and a held
+                 # open-end lift stays safe; with 30 / 0.2 / 1.0 (the old setting) drops below 12 cm never spill, so
+                 # letting go was a safe fallback. Damping 0.4 makes the candies jitter out of a held bag; keep >= 0.5.
+                 candy_fill_to: float = 0.7,
+                 candy_damping: float = 0.5,
                  bag_size: Tuple[float, float, float] = (0.06, 0.16, 0.05),  # width (x), length (y), height (z)
                  wall: float = 0.005,
                  control_dt: float = 0.05,
@@ -55,6 +63,7 @@ class FrankaSkittlesEnv(gym.Env):
                  hand_tilt_noise: float = 0.35,
                  hand_start_pos: Tuple[float, float, float] = (0.5, 0.0, 0.28),
                  wm_image_size: int = 0,
+                 stiff_contacts: bool = True,
                  seed: Optional[int] = None):
         self.image_size = image_size
         # optional second, native-resolution render of both cameras for the world model (obs keys image_{s},
@@ -62,6 +71,8 @@ class FrankaSkittlesEnv(gym.Env):
         self.wm_image_size = wm_image_size if wm_image_size and wm_image_size != image_size else 0
         self.n_candies = n_candies
         self.candy_radius = candy_radius
+        self.candy_fill_to = candy_fill_to
+        self.candy_damping = candy_damping
         self.bag_size = np.array(bag_size)
         self.wall = wall
         self.max_episode_steps = max_episode_steps
@@ -77,6 +88,21 @@ class FrankaSkittlesEnv(gym.Env):
 
         self.model = self._build_model().compile()
         self.model.opt.timestep = 0.002
+        # Stiff contacts (added 2026-12-01). With MuJoCo's default soft contacts (solref 0.02, solimp 0.9 / 0.95) the
+        # position-controlled arm (up to 87 Nm per joint) drives the fingers 2-5 cm into / through the 5 mm bag walls
+        # and the bag several cm into the table when the hand is pushed onto the bag; a finger inside the bag then
+        # squeezes candies out through a wall, which counts as a spill. solref 0.004 (= 2 x timestep, the stiffest
+        # stable setting) and solimp 0.99 / 0.999 on every geom keep finger-wall penetration to a few mm and stop
+        # those escapes; scripted lifts (closed end spills, open end holds) are unchanged. False = the old physics,
+        # which all data collected before 2026-12-01 (franka_paper256, franka_skittles_il, ...) used.
+        self.stiff_contacts = stiff_contacts
+        if stiff_contacts:
+            self.model.geom_solref[:] = [2 * self.model.opt.timestep, 1.0]
+            self.model.geom_solimp[:, :3] = [0.99, 0.999, 0.001]
+        if candy_damping != 1.0:  # candy geoms only (contact solref is mixed with the other geom's)
+            for b in range(n_candies):
+                g = self.model.body_geomadr[self.model.body(f"candy{b}").id]
+                self.model.geom_solref[g, 1] = candy_damping
         self.n_substeps = int(round(control_dt / self.model.opt.timestep))
         self.data = mujoco.MjData(self.model)
         self.renderer = mujoco.Renderer(self.model, image_size, image_size)
@@ -225,13 +251,13 @@ class FrankaSkittlesEnv(gym.Env):
         return d.qpos[self.arm_qadr].copy()
 
     def _candy_spawn_positions(self, bag_pos, bag_quat) -> np.ndarray:
-        """Grid inside the bag, in the closed half so nothing starts near the opening."""
+        """Grid inside the bag, filled from the closed end (only up to y = -l/2 * candy_fill_to)."""
         w, l, h = self.bag_size
         r, t = self.candy_radius, self.wall
         gap = 2 * r + 0.001
         xs = np.arange(-w / 2 + t + r + 0.001, w / 2 - t - r, gap)
         zs = np.arange(-h / 2 + t + r + 0.001, h / 2 - t - r, gap)
-        ys = np.arange(l / 2 - t - r - 0.001, -l / 2 * 0.2, -gap)
+        ys = np.arange(l / 2 - t - r - 0.001, -l / 2 * self.candy_fill_to, -gap)
         grid = np.array([[x, y, z] for y in ys for z in zs for x in xs])
         if len(grid) < self.n_candies:
             raise ValueError(f"bag fits {len(grid)} candies, asked for {self.n_candies}")

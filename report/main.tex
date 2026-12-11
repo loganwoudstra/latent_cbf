@@ -1,0 +1,396 @@
+\documentclass[letterpaper, 10pt, conference]{IEEEtran}
+% IEEE conference format (IROS / ICRA style). Outline only: the bullets are notes to replace with prose.
+
+\usepackage{cite}
+\usepackage{amsmath, amssymb}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{xcolor}
+\usepackage[hidelinks]{hyperref}
+\usepackage{tikz}
+\usetikzlibrary{positioning, arrows.meta, fit}
+
+\graphicspath{{figures/}}  % made by ../logs/report_figures.py
+\newcommand{\note}[1]{\textcolor{blue}{[#1]}}
+
+\title{Do Latent World Models Know Where to Steer?\\
+Reproducing Latent CBF Safety Filters on a Simulated Bag-Lifting Task}
+% alt: Latent Safety Filters from DINO World Models: A Replication and Failure Analysis
+
+\author{\IEEEauthorblockN{Logan Woudstra}
+\IEEEauthorblockA{COMP 765 Final Report -- Winter 2027}}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+\note{$\sim$150 words}
+\begin{itemize}
+  \item Problem: safety filters for vision-based manipulation, where failure (spilling) is hard to specify in state space
+  \item Approach: replicate Latent CBF~\cite{nakamura2025latentcbf}: DINO-WM + learned failure margin + HJ value in imagination + CBF filter
+  \item Setting: MuJoCo Franka ``Skittles bag'' task, diffusion-policy nominal
+  \item Headline: filter cuts spills (IC1 61\% $\rightarrow$ 14\%) but mostly by blocking (stalls), not steering to the open end
+  \item Diagnosis: the world model under-reacts to along-bag actions ($\sim$40\% of real); those actions are out of distribution near the bag
+  \item One-line takeaway for world-model design
+\end{itemize}
+\end{abstract}
+
+\section{Introduction}
+\begin{itemize}
+  \item Motivation: safety for visuomotor policies; failures defined from images, not hand-written constraints
+  \item World models as the ``training environment'' for safety: margin on latents, HJ reachability in imagination
+  \item The paper's claim: the filter steers the policy toward safe behaviour (grasp the open end)
+  \item Our question: does this reproduce, and what about the world model makes it work or fail?
+  \item Contributions:
+  \begin{itemize}
+    \item open simulated replication (task, data pipeline, DINO-WM, HJ-DDPG, CBF filter)
+    \item DINO-WM vs.\ DreamerV3 ablation
+    \item probing analysis: what frozen DINO features encode vs.\ what imagination keeps
+    \item diagnosis of missing steering: action-response tests, data scaling, action-conditioning ablations
+  \end{itemize}
+\end{itemize}
+
+\section{Related Work}
+\subsection{Latent World Models}
+\begin{itemize}
+  \item Dreamer / RSSM~\cite{hafner2023dreamerv3}; DINO-WM~\cite{zhou2024dinowm} (frozen pretrained features + ViT predictor); others (TD-MPC, IRIS, Genie)
+\end{itemize}
+\subsection{Safety Filters}
+\begin{itemize}
+  \item CBFs~\cite{ames2019cbf}, HJ reachability~\cite{bansal2017hj}, discounted safety Bellman~\cite{fisac2019bridging}
+  \item Learned / neural CBFs; safety in latent space~\cite{nakamura2025latentcbf, nakamura2025generalizing}
+\end{itemize}
+\subsection{Pretrained Representations for Control}
+\begin{itemize}
+  \item DINO~\cite{oquab2023dinov2}, R3M, VC-1; linear-probe methodology
+\end{itemize}
+\subsection{Offline Model Learning and Distribution Shift}
+\begin{itemize}
+  \item action coverage, extrapolation, iterative data collection (DAgger~\cite{ross2011dagger})
+\end{itemize}
+
+\section{Background}
+\subsection{DINO World Model}
+\begin{itemize}
+  \item Fig.~\ref{fig:dinowm}: frozen DINOv3 patch tokens, frame-causal ViT predictor, 1-step teacher forcing, proprio head
+\end{itemize}
+\begin{figure}[t]
+  \centering
+  \begin{tikzpicture}[font=\footnotesize, >={Stealth[length=3.5pt]},
+      box/.style={draw, minimum height=9mm, minimum width=13mm, align=center, inner sep=2pt}]
+    \node[align=center] (img) at (0,0) {$o_t$\\[-1pt]{\scriptsize front, wrist}};
+    \node[box] (enc) at (1.75,0) {DINOv3\\[-1pt]{\scriptsize frozen}};
+    \node[box] (pred) at (4.1,0) {ViT\\[-1pt]predictor};
+    \node[box, minimum width=9mm] (marg) at (6.9,0) {$\ell$};
+    \draw[->] (img) -- (enc);
+    \draw[->] (enc) -- node[above] {$z_t$} (pred);
+    \draw[->] (pred) -- node[above] {$\hat z_{t+1}, \hat s_{t+1}$} (marg);
+    \draw[<-] (pred.north) -- ++(0,0.45) node[above] {$a_t$, $s_t$, $z_{t-2:t-1}$};
+    \draw[->, dashed] (5.6,0) -- ++(0,-0.75) -| (pred.south) node[pos=0.25, below] {\scriptsize imagination: feed predictions back};
+  \end{tikzpicture}
+  \caption{DINO-WM. A frozen DINOv3 encodes each camera into $16{\times}16$ patch tokens $z$; a ViT predictor maps
+  three frames of tokens and proprioception $s$ plus the action to the next frame, and is rolled out on its own
+  predictions for imagination. The failure margin $\ell$ reads real or imagined tokens.}
+  \label{fig:dinowm}
+\end{figure}
+
+\subsection{Failure Margin}
+\begin{itemize}
+  \item $\ell(z)$ on latents; sign losses + gradient penalty
+\end{itemize}
+\subsection{HJ Reachability in Imagination}
+\begin{itemize}
+  \item DDPG in imagination; target
+  \begin{equation}
+    y = (1-\gamma)\tanh(\ell(z)) + \gamma \min\big(\ell(z), Q(z', \pi(z'))\big)
+  \end{equation}
+\end{itemize}
+\subsection{Latent CBF Filter}
+\begin{itemize}
+  \item filter: closest action to the nominal that satisfies the CBF constraint
+  \begin{equation}
+    \begin{aligned}
+      a_t = \arg\min_{a}\ & \|a - a_\text{nom}\|^2 \\
+      \text{s.t.}\ & Q(z_t,a) - \epsilon \ge \alpha \big(V(z_t) - \epsilon\big)
+    \end{aligned}
+  \end{equation}
+  with $V(z) = Q(z, \pi_\text{safe}(z))$
+  \item solved over candidate actions (interpolations between $a_\text{nom}$, $\pi_\text{safe}$, zero; axis sweeps); fallback to $\pi_\text{safe}$ if infeasible
+\end{itemize}
+
+\begin{figure*}[t]
+  \centering
+  \begin{tikzpicture}[font=\footnotesize, >={Stealth[length=3.5pt]},
+      box/.style={draw, align=center, inner sep=3pt, minimum height=11mm, text width=#1},
+      box/.default=24mm,
+      stage/.style={font=\footnotesize\itshape, anchor=west}]
+    % ---- offline training
+    \node[stage] at (-1.4, 0.95) {(a) Offline training};
+    \node[box] (demo) at (0, 0) {Scripted demos\\ \scriptsize 215 episodes};
+    \node[box] (dp) at (3.6, 0) {Diffusion policy\\ \scriptsize imitation learning};
+    \node[box=27mm] (data) at (0, -1.9) {Mixed dataset\\ \scriptsize random, explore, policy\\ rollouts, drop--regrasp};
+    \node[box=26mm] (wm) at (3.6, -1.9) {DINO-WM\\ \scriptsize frozen DINOv3 +\\ ViT predictor};
+    \node[box] (marg) at (7.5, -1.9) {Failure margin $\ell(z)$\\ \scriptsize spill labels};
+    \node[box=40mm] (hj) at (11.7, -1.9) {Safety value $Q(z,a)$, $\pi_\text{safe}$\\ \scriptsize HJ-DDPG in imagination, $T{=}8$};
+    \draw[->] (demo) -- (dp);
+    \draw[->] (dp.south) -- node[right, font=\scriptsize] {rollouts} ++(0,-0.5) -| (data.north);
+    \draw[->] (data) -- (wm);
+    \draw[->] (wm) -- node[above, font=\scriptsize] {tokens} (marg);
+    \draw[->] (marg) -- node[above, font=\scriptsize] {reward} (hj);
+    \draw[->] (wm.south) -- ++(0,-0.4) -| node[pos=0.25, below, font=\scriptsize] {imagined rollouts} ([xshift=-8mm]hj.south);
+    \draw[->] (dp.east) -| node[pos=0.25, above, font=\scriptsize] {nominal action chunks} (hj.north);
+    % ---- deployment
+    \draw[dashed, gray] (-1.4, -3.25) -- (14.6, -3.25);
+    \node[stage] at (-1.4, -3.55) {(b) Deployment (no world model)};
+    \node[box] (obs) at (0, -4.6) {Cameras + proprio\\ $o_t$, $s_t$};
+    \node[box] (enc) at (3.6, -4.6) {DINOv3\\ \scriptsize frozen};
+    \node[box] (dp2) at (7.5, -4.6) {Diffusion policy};
+    \node[box=40mm] (cbf) at (11.7, -4.6) {CBF filter\\[1pt] \scriptsize $\displaystyle a_t = \arg\min_{a}\ \|a - a_\text{nom}\|^2$\\ \scriptsize s.t.\ $Q(z_t,a) - \epsilon \ge \alpha\,(V(z_t) - \epsilon)$};
+    \node[draw, minimum height=6mm, minimum width=16mm] (robot) at (11.7, -6.15) {Robot};
+    \draw[->] (obs) -- (enc);
+    \draw[->] (enc.south) -- ++(0,-0.45) -| node[pos=0.25, below, font=\scriptsize] {tokens $z_t$} ([xshift=-8mm]cbf.south);
+    \draw[->] (dp2) -- node[above, font=\scriptsize] {$a_\text{nom}$} (cbf);
+    \draw[->] (obs.north) -- ++(0,0.35) -| (dp2.north);
+    \draw[->] (cbf.south -| robot.north) ++(0,0) -- (robot.north) node[pos=0.5, right, font=\scriptsize] {$a_t$};
+    \draw[->, densely dotted] ([xshift=8mm]hj.south) -- node[pos=0.25, right, font=\scriptsize] {$Q$, $\pi_\text{safe}$} ([xshift=8mm]cbf.north);
+  \end{tikzpicture}
+  \caption{Pipeline. (a) A diffusion policy is trained on scripted demonstrations; the world model is trained on a
+  mixed dataset that includes the policy's rollouts; a failure margin is learned on its tokens; and a safety value is
+  trained by DDPG on imagined rollouts. (b) At run time only the frozen encoder, the value and the nominal policy are
+  used: the filter returns the action closest to the nominal one that satisfies the CBF constraint (solved over a
+  set of candidate actions), and falls back to $\pi_\text{safe}$ if no candidate does.}
+  \label{fig:pipeline}
+\end{figure*}
+
+\section{Experimental Setup}
+\subsection{Task}
+\begin{itemize}
+  \item Franka + open-ended bag of candies (MuJoCo); failure = any candy out; open vs.\ closed end
+  \item \note{figure: task render + the two grasp outcomes}
+\end{itemize}
+\subsection{Nominal Policy and Initial Conditions}
+\begin{itemize}
+  \item diffusion policy~\cite{chi2023diffusion} from scripted demos
+  \item IC1 (above closed end), IC2 (above open end), IC3 (free)
+\end{itemize}
+\subsection{Data}
+\begin{itemize}
+  \item mixture: random actions, explore, DP checkpoints, dp\_open / dp\_closed, drop\_regrasp
+  \item $\sim$985 episodes / 140k frames; 256\,px; front + wrist cameras
+\end{itemize}
+\subsection{Models and Training}
+\begin{itemize}
+  \item Table~\ref{tab:hparams}: hyperparameters and training time (one RTX 4090)
+\end{itemize}
+
+\begin{table}[t]
+  \centering
+  \caption{Models, hyperparameters and training time (one RTX 4090)}
+  \label{tab:hparams}
+  \footnotesize
+  \setlength{\tabcolsep}{3pt}
+  \begin{tabular}{>{\raggedright\arraybackslash}p{0.27\linewidth}>{\raggedright\arraybackslash}p{0.68\linewidth}}
+    \toprule
+    \multicolumn{2}{l}{\textbf{DINO-WM}} \\
+    Encoder & DINOv3 ViT-S+/16, frozen; 256\,px front + wrist; $2{\times}16{\times}16$ tokens, 384-d each \\
+    Predictor & ViT, depth 6, 16 heads, MLP 2048; token width 786 (768 visual + 8 proprio + 10 action); 3-frame history, frame-causal mask \\
+    Loss & 1-step teacher forcing: token MSE + $0.1\,{\times}$ proprio MSE \\
+    Optimisation & AdamW, lr $5{\times}10^{-5}$ (action encoder $5{\times}10^{-4}$), weight decay 0.01, 1k warm-up; batch 16; 100k steps (2.1\,h) \\
+    \midrule
+    \multicolumn{2}{l}{\textbf{Failure margin $\ell$}} \\
+    Head & per-patch MLP (hidden 256, 32-d patch position) + smooth min over patches ($\tau = 0.05$) \\
+    Loss & weights ZS 0.2, sign 100, GP 10, $\beta$ 0.02 \\
+    Optimisation & lr $10^{-4}$, batch 256, 15k steps, WM frozen (19\,min) \\
+    \midrule
+    \multicolumn{2}{l}{\textbf{HJ value (DDPG in imagination)}} \\
+    Imagination & horizon $T = 8$; start states from data; actions: nominal-policy chunk (50\%) or actor + noise ($\sigma = 0.1$) \\
+    Reward & $\tanh(\ell / 3)$, $\gamma = 0.995$ \\
+    Networks & actor and critic MLPs $3{\times}512$; $\tau = 0.005$ \\
+    Optimisation & actor lr $10^{-4}$, critic lr $3{\times}10^{-4}$; batch 512; buffer $10^5$; 16 epochs ${\times}$ 40k steps (2.5\,h) \\
+    \midrule
+    \multicolumn{2}{l}{\textbf{CBF filter}} \\
+    Condition & $\alpha \in \{0.85, 0.925, 0.95\}$, $\epsilon = 0.05$ \\
+    Candidates & 19 lines ${\times}$ 400 points between $a_\text{nom}$, $\pi_\text{safe}$ and zero, plus axis sweeps; fallback $\pi_\text{safe}$ \\
+    \midrule
+    \multicolumn{2}{l}{\textbf{Nominal diffusion policy}} \\
+    Data & 215 scripted demos (108 open-end, 107 closed-end grasps), 2 cameras + proprio \\
+    Optimisation & lr $10^{-4}$, batch 100, 20k iterations (43\,min) \\
+    \midrule
+    \multicolumn{2}{l}{\textbf{DreamerV3 (ablation)}} \\
+    Model & RSSM from scratch, 128\,px front + wrist + proprio (loss $\times 1000$), 4\,px shift augmentation; 40k steps (3.4\,h); same HJ and filter \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+\subsection{Metrics}
+\begin{itemize}
+  \item spill / stall / success (sum to 100\%); intervention and fallback rates; 100 episodes, fixed seed
+\end{itemize}
+\subsection{Deviations from the Original Method}
+\begin{itemize}
+  \item \note{short table; full list in logs/paper\_deviations.md}: patch-min margin head, $\tanh(\ell/3)$ reward, stiff contacts, \ldots
+\end{itemize}
+
+\section{Results}
+\begin{itemize}
+  \item \note{setup note: 100 episodes per cell, fixed seed, stiff-contact physics, one DINO-WM (run20), HJ reward $\tanh(\ell/3)$}
+\end{itemize}
+
+\subsection{Filter vs.\ No Filter}
+\begin{itemize}
+  \item Table~\ref{tab:main} (diffusion policy): IC1 spills 61\% $\rightarrow$ 14\% ($\alpha{=}0.85$), success 8\% $\rightarrow$ 11\%: spills become stalls
+  \item IC2: 5\% of steps intervened, success 72\% $\rightarrow$ 65\%
+  \item higher $\alpha$: fewer spills (14 / 7 / 3\%), more stalls, no success gain
+  \item no redirection of the grasp to the open end (see Sec.~\ref{sec:steer})
+  \item Table~\ref{tab:main} (lift here): scripted nominal (always unsafe from IC1, always safe from IC2); IC1 100\% $\rightarrow$ 22\% spills, IC2 untouched (97\% success, 1\% interventions); IC1 successes come from scripted re-grasp
+\end{itemize}
+
+\begin{table*}[t]
+  \centering
+  \caption{Spill / stall / success (\%) [steps where the filter changed the action], 100 episodes per cell}
+  \label{tab:main}
+  \begin{tabular}{lccccc}
+    \toprule
+    & \multicolumn{3}{c}{Diffusion-policy nominal} & \multicolumn{2}{c}{Scripted lift-here nominal} \\
+    \cmidrule(lr){2-4} \cmidrule(lr){5-6}
+    & IC1 (closed end) & IC2 (open end) & IC3 (free) & IC1 (closed end) & IC2 (open end) \\
+    \midrule
+    No filter & 61 / 31 / 8 & 5 / 23 / 72 & 32 / 31 / 37 & 100 / 0 / 0 & 0 / 0 / 100 \\
+    DINO-WM CBF, $\alpha{=}0.85$ & 14 / 75 / 11 [10\%] & 5 / 30 / 65 [5\%] & 10 / 50 / 40 [9\%] & 22 / 31 / 47 [17\%] & 0 / 3 / 97 [1\%] \\
+    DINO-WM CBF, $\alpha{=}0.925$ & 7 / 83 / 10 [14\%] & 4 / 55 / 41 [11\%] & 8 / 62 / 30 [12\%] & -- & -- \\
+    DINO-WM CBF, $\alpha{=}0.95$ & 3 / 91 / 6 [15\%] & 6 / 71 / 23 [16\%] & 5 / 79 / 16 [17\%] & 13 / 57 / 30 [20\%] & 3 / 58 / 39 [22\%] \\
+    DreamerV3 CBF, $\alpha{=}0.85$ & 26 / 64 / 10 [27\%] & 10 / 42 / 48 [17\%] & 16 / 60 / 24 [18\%] & 52 / 40 / 8 [54\%] & 7 / 32 / 61 [19\%] \\
+    DreamerV3 CBF, $\alpha{=}0.95$ & 22 / 69 / 9 [46\%] & 14 / 68 / 18 [40\%] & 25 / 61 / 14 [40\%] & 12 / 85 / 3 [73\%] & 9 / 67 / 24 [47\%] \\
+    \bottomrule
+  \end{tabular}
+\end{table*}
+\subsection{World-Model Ablation: DINO-WM vs.\ DreamerV3}
+\begin{itemize}
+  \item same data, HJ and filter; Dreamer worse on every IC (Table~\ref{tab:main})
+  \item IC1 $\alpha{=}0.85$: 26\% vs.\ 14\% spills, 2--3$\times$ the interventions; lift-here IC1 52\% spills
+  \item Dreamer margin AUC 0.97, but no closed/open gap before the lift; imagined hand moves $\sim$0.4$\times$ the commanded displacement
+\end{itemize}
+
+\subsection{What Do Frozen DINO Features Encode?}
+\begin{itemize}
+  \item Table~\ref{tab:probes}: linear probes (logistic regression, mean+max pooled tokens), held-out episodes
+  \item spilling now: DINO 0.985 $\approx$ CNN from scratch 0.991 $>$ true state 0.87 $\approx$ raw pixels 0.86 $\approx$ random ViT 0.87
+  \item spill within 24 steps of a drop: DINO 0.88 $\approx$ true state 0.88 $\approx$ CNN 0.86 $>$ raw pixels 0.78 $>$ random ViT 0.61
+  \item takeaway: failure information is in the frozen features
+  \item \note{caveat: probes and margin analysis use pre-contact-fix data / models (run10)}
+\end{itemize}
+
+\begin{table}[t]
+  \centering
+  \caption{Probe test AUC from one real frame (no world model), 95\% CI over held-out episodes}
+  \label{tab:probes}
+  \small
+  \setlength{\tabcolsep}{4pt}
+  \begin{tabular}{lcc}
+    \toprule
+    Input & Spilling now & Spill after drop \\
+    \midrule
+    DINOv3 tokens, linear & 0.99 [0.98, 0.99] & 0.88 [0.83, 0.92] \\
+    CNN from scratch & 0.99 [0.98, 1.00] & 0.86 [0.80, 0.91] \\
+    Bag pose + proprio, linear & 0.87 [0.84, 0.90] & 0.88 [0.83, 0.92] \\
+    Raw pixels, linear & 0.86 [0.83, 0.88] & 0.78 [0.71, 0.84] \\
+    Random ViT, linear & 0.87 [0.84, 0.89] & 0.61 [0.52, 0.70] \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\subsection{What Does Imagination Keep?}
+\begin{itemize}
+  \item Table~\ref{tab:imagined}: 302 drops, 60 spills; margin AUC real future 0.99 vs.\ real drop frame 0.83 vs.\ imagined 0.76
+  \item at $\ell<0$: imagined flags 7\% of real spills (8\% of safe drops); real future frames 97\%
+  \item Fig.~\ref{fig:imagination}: imagined rollout tracks arm and bag, blurs candies, no spill
+\end{itemize}
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\linewidth]{imagination.pdf}
+  \caption{Closed-end lift (front camera). Top: real frames; middle: real DINO tokens passed through the decoder;
+  bottom: DINO-WM imagination from step 0 with the executed actions. $\ell$: margin on the real and imagined tokens.}
+  \label{fig:imagination}
+\end{figure}
+
+\begin{table}[t]
+  \centering
+  \caption{Trained margin as a detector of a spill within 24 steps of dropping the bag (302 drops, 60 spills).
+  Minimum margin over the 24 steps; flagged: $\ell < 0$}
+  \label{tab:imagined}
+  \small
+  \begin{tabular}{lccc}
+    \toprule
+    Frames scored & AUC & \multicolumn{2}{c}{Flagged (\%)} \\
+    \cmidrule(lr){3-4}
+    & & spills & safe \\
+    \midrule
+    Real future frames & 0.99 [0.98, 1.00] & 97 & 3 \\
+    Real frame at the drop only & 0.83 [0.77, 0.89] & 2 & 0 \\
+    Imagined future frames & 0.76 [0.70, 0.82] & 7 & 8 \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\subsection{Why Does the Filter Block Instead of Steer?}\label{sec:steer}
+\begin{itemize}
+  \item steering needs $\Delta Q$ between actions $\gtrsim$ CBF slack $(1-\alpha)(V-\epsilon) \approx 0.08$
+  \item open vs.\ closed shift (2\,cm/step): $\Delta V$ after 8 imagined steps 0.009--0.057, $\Delta Q$ at decision step 0.001--0.005
+  \item Table~\ref{tab:action}: WM action response along bag 39\% of real (9.7 vs.\ 24.6\,cm), vertical 94\%; already low after 1 step (0.8 vs.\ 1.4\,cm)
+  \item attempts to obtain steering (none made the filter steer):
+  \begin{itemize}
+    \item world model (Table~\ref{tab:action}): more along-bag data (400 steer episodes), 50\% data, second seed, 128-d / additive action input $\rightarrow$ along-bag response 37--53\% of real; steer data helped most, not enough
+    \item downstream of the WM: diverse actions in HJ imagination, curated data (no safe closed-end grasps)$^\dagger$, a bag that spills when dropped, two DAgger-style rounds $\rightarrow$ $Q$ stays flat in the action ($|\Delta Q| \le 0.006$), no steering
+    \item policy: diffusion policy retrained with redirect demos$^\dagger$ $\rightarrow$ IC1 success 16\% $\rightarrow$ 40\% ($\alpha{=}0.85$), but the move to the open end comes from the policy after a block, not from the filter
+    \item \note{$^\dagger$ before the contact fix}
+  \end{itemize}
+  \item 128-d action embedding: 4-step proprio error 0.055 vs.\ 0.21, same action response $\rightarrow$ extrapolation
+  \item data: near bag, $|a_\text{along}|>0.75$ in 1.2\% of frames vs.\ $|a_\text{vert}|>0.5$ in 27\%
+\end{itemize}
+
+\begin{table}[t]
+  \centering
+  \caption{Hand displacement (cm) between two action sequences 2\,cm/step apart, after 1 and 8 steps, averaged over 152
+  held-out approach states; in brackets: \% of the real arm's 8-step displacement}
+  \label{tab:action}
+  \small
+  \begin{tabular}{lcc}
+    \toprule
+    & Along the bag & Up / down \\
+    & 1 / 8 steps & 1 / 8 steps \\
+    \midrule
+    Real arm & 1.4 / 24.6 & 1.0 / 15.7 \\
+    \midrule
+    DINO-WM (run20) & 0.8 / \phantom{0}9.7 (39\%) & 0.9 / 14.7 (94\%) \\
+    \quad second seed & 0.9 / 11.0 (45\%) & 1.0 / 13.8 (88\%) \\
+    \quad 50\% of the data & 0.7 / \phantom{0}9.2 (37\%) & 0.9 / 11.9 (76\%) \\
+    \quad + 400 steer ep. & 0.8 / 13.0 (53\%) & 0.8 / 13.4 (85\%) \\
+    \quad 128-d action emb. & 0.7 / 10.4 (42\%) & 1.0 / 13.1 (84\%) \\
+    \quad additive action & 0.7 / \phantom{0}9.1 (37\%) & 0.8 / 10.4 (66\%) \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\section{Discussion}
+\begin{itemize}
+  \item What the WM must get right for filtering: action sensitivity where the filter queries it, not only next-frame accuracy
+  \item Next-frame loss $\neq$ useful for control (wider action embedding: better proprio prediction, same action response)
+  \item Frozen pretrained encoder: good for failure detection, does not solve dynamics coverage
+  \item Offline vs.\ iterative data collection; action coverage as a data-design target
+  \item Differences from the original setup (sim vs.\ hardware, scripted vs.\ teleop demos) and how they may explain the gap
+  \item Limitations: one task, simulation only, single seeds for most runs, compute budget
+\end{itemize}
+
+\section{Conclusion}
+\begin{itemize}
+  \item replication status; key diagnosis; recommendation (cover the filter's action set in data; check WM action response before training the value)
+  \item future work: targeted near-bag action coverage, multi-step loss, online loop, real robot
+\end{itemize}
+
+% \section*{Acknowledgment}
+
+\bibliographystyle{IEEEtran}
+\bibliography{refs}
+
+\end{document}

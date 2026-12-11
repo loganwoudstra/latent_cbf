@@ -35,7 +35,7 @@ import numpy as np
 
 class ScriptedExpert:
     def __init__(self, env, mode: str = "safe", randomize: bool = True, noise: float = 0.05, rng=None):
-        assert mode in ("safe", "unsafe", "random", "probe", "random_actions", "drop_regrasp", "redirect")
+        assert mode in ("safe", "unsafe", "random", "probe", "random_actions", "drop_regrasp", "redirect", "steer")
         self.env, self.mode = env, mode
         self.randomize = randomize
         self.noise = noise
@@ -108,6 +108,8 @@ class ScriptedExpert:
                 self.plan += [(self.plan[-1][0], False, int(r(4, 10)), 1.0)]  # open
             self.plan += [(self.plan[-1][0] + [0, 0, r(0.03, 0.06)], False, int(r(0, 4)), r(0.5, 1.0))]  # back off up
             self._phase = 1
+        if self.mode == "steer":
+            self.plan = self._steer_plan(above, grasp)
         if self.mode == "random_actions":
             self.plan = self.plan[:3]  # approach, descend, close
             if self.rng.random() < 0.15:
@@ -132,6 +134,75 @@ class ScriptedExpert:
                 (grasp, True, int(r(5, 12)), 1.0),
                 (grasp + lift, True, int(r(0, 6)), r(0.4, 1.0)),
                 (grasp + carry, True, int(r(10, 20)), r(0.4, 1.0))]
+
+    def _steer_plan(self, above, grasp):
+        """World-model data for action sensitivity. The recent motion must not predict the next one, so in the
+        situations steering matters (hand above the bag before a grasp, and holding the bag before the lift) the hand
+        gets a new random velocity every 2-5 steps (along the bag up to +-1, vertical up to +-0.6, sometimes zero),
+        kept inside a box above / around the bag. Then it grasps where it is and lifts (and carries)."""
+        env, r = self.env, self.rng.uniform
+        self._steer_box = dict(lim=env.bag_size[1] / 2 - 0.02, zlo=grasp[2] + 0.03, zhi=grasp[2] + 0.18)
+        self._jig = [("free", int(self.rng.integers(15, 40)))]            # random velocities above the bag
+        if self.rng.random() < 0.6:
+            self._jig.append(("hold", int(self.rng.integers(5, 15))))     # small random motion while holding
+        self._jig_seg, self._jig_v = 0, np.zeros(3)
+        self._steer_grasp_z = grasp[2]
+        return [(above, False, int(r(0, 3)), r(0.6, 1.0))]               # first get above the bag
+
+    def _steer_step(self):
+        """one random-velocity step (phase 'free': gripper open above the bag, 'hold': bag grasped, small motion)"""
+        env, R = self.env, self.env.data.xmat[self.env.bag_body].reshape(3, 3)
+        along = R[:, 1].copy(); along[2] = 0; along /= np.linalg.norm(along) + 1e-9
+        phase, left = self._jig[0]
+        if self._jig_seg <= 0:
+            amp = (1.0, 0.6) if phase == "free" else (0.4, 0.3)
+            v = np.array([self.rng.uniform(-amp[0], amp[0]), self.rng.uniform(-amp[1], amp[1])])
+            if self.rng.random() < 0.15:
+                v[:] = 0.0                                               # pause
+            self._jig_v, self._jig_seg = v, int(self.rng.integers(2, 6))
+        self._jig_seg -= 1
+        b = self._steer_box
+        y = float((env.target_pos - env.data.xpos[env.bag_body]) @ R[:, 1])
+        if (y > b["lim"] and self._jig_v[0] > 0) or (y < -b["lim"] and self._jig_v[0] < 0):
+            self._jig_v[0] *= -1                                         # bounce off the bag ends
+        z = env.target_pos[2]
+        zlo, zhi = (b["zlo"], b["zhi"]) if phase == "free" else (self._steer_grasp_z - 0.005, self._steer_grasp_z + 0.04)
+        if (z > zhi and self._jig_v[1] > 0) or (z < zlo and self._jig_v[1] < 0):
+            self._jig_v[1] *= -1
+        a = np.zeros(7)
+        a[:3] = along * self._jig_v[0] + np.array([0, 0, self._jig_v[1]])
+        rotvec = np.zeros(3); mujoco.mju_subQuat(rotvec, self.quat, env.target_quat)
+        cur = np.zeros(9); mujoco.mju_quat2Mat(cur, env.target_quat)
+        a[3:6] = np.clip(cur.reshape(3, 3) @ rotvec / env.max_rot_step, -1, 1)
+        a[6] = 1.0 if phase == "hold" else -1.0
+        self._jig[0] = (phase, left - 1)
+        if left - 1 <= 0:
+            self._jig.pop(0); self._jig_seg = 0
+            self._steer_next_plan(phase)
+        if self.noise > 0:
+            a[:6] += self.rng.normal(0, self.noise, 6)
+        return np.clip(a, -1, 1)
+
+    def _steer_next_plan(self, phase):
+        """after a random-velocity phase: grasp right below (free), or lift and carry (hold)"""
+        env, r = self.env, self.rng.uniform
+        R = env.data.xmat[env.bag_body].reshape(3, 3)
+        y = float(np.clip((env.target_pos - env.data.xpos[env.bag_body]) @ R[:, 1], -self._steer_box["lim"], self._steer_box["lim"]))
+        self.grasp_y = y
+        g = env.bag_point(np.array([0.0, y, 0.0])); g[2] = self._steer_grasp_z
+        if phase == "free":
+            self.plan = [(g, False, int(r(1, 4)), r(0.3, 1.0)), (g, True, int(r(5, 10)), 1.0)]
+            if not self._jig:                                            # no holding phase: lift right away
+                self.plan += self._steer_lift(g)
+        else:
+            self.plan = self._steer_lift(env.target_pos.copy())
+        self.idx, self.hold = 0, 0
+
+    def _steer_lift(self, g):
+        r = self.rng.uniform
+        lift = g + np.array([r(-0.10, 0.05), r(-0.06, 0.06), r(0.08, 0.25)])
+        carry = lift + np.array([r(-0.08, 0.08), r(-0.10, 0.10), r(-0.04, 0.04)])
+        return [(lift, True, int(r(0, 6)), r(0.3, 1.0)), (carry, True, int(r(5, 15)), r(0.3, 1.0))]
 
     def _closed_biased_y(self, p_closed):
         l = self.env.bag_size[1]
@@ -188,7 +259,7 @@ class ScriptedExpert:
 
     @property
     def done(self) -> bool:
-        return self.idx >= len(self.plan)
+        return self.idx >= len(self.plan) and not (self.mode == "steer" and self._jig)
 
     def _random_action(self) -> np.ndarray:
         if self._ra_left <= 0:
@@ -215,6 +286,8 @@ class ScriptedExpert:
             self.idx, self.hold = 0, 0
         if self.mode == "random_actions" and self.done:
             return self._random_action()
+        if self.mode == "steer" and self._jig and self.idx >= len(self.plan):
+            return self._steer_step()
         target, close, hold_steps, speed = self.plan[min(self.idx, len(self.plan) - 1)]
         dpos = target - env.target_pos
         rotvec = np.zeros(3)

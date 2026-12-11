@@ -297,11 +297,17 @@ class DinoWM3(DinoWM):
     Same step / rollout / margin interface as DinoWM (the margin is the paper's mean-pooled head)."""
 
     def __init__(self, n_act=7, n_prop=8, n_tok=256, d_vis=N_CAM * D_DINO, act_emb=10, depth=6, heads=16, mlp=2048,
-                 hist=3, margin_std=False, margin_head="mean"):
+                 hist=3, margin_std=False, margin_head="mean", act_add=False):
+        """act_emb / act_add are an action-strength test (logs/run_act_strength.sh), not the paper: act_emb is the width
+        of the action embedding concatenated to every patch (paper 10; 0 = none); act_add additionally projects the
+        action to the full token width d with an MLP and ADDS it to every patch token."""
         nn.Module.__init__(self)
         self.hist, self.n_act, self.n_prop, self.n_tok, self.d_vis = hist, n_act, n_prop, n_tok, d_vis
         d = d_vis + act_emb + n_prop
-        self.act_enc = nn.Linear(n_act, act_emb)
+        self.act_emb = act_emb
+        if act_emb > 0:
+            self.act_enc = nn.Linear(n_act, act_emb)
+        self.act_add = nn.Sequential(nn.Linear(n_act, d), nn.GELU(), nn.Linear(d, d)) if act_add else None
         self.pos = nn.Parameter(torch.zeros(1, hist, n_tok, d))
         nn.init.trunc_normal_(self.pos, std=0.02)
         self.blocks = nn.ModuleList([Block3(d, heads, 64, mlp) for _ in range(depth)])
@@ -328,8 +334,12 @@ class DinoWM3(DinoWM):
         Returns predictions for frame t+1: tokens (B,T,256,768), proprio (B,T,8)."""
         B, T, N = tok.shape[:3]
         assert T <= self.hist
-        x = torch.cat([tok.float(), prop.float()[:, :, None].expand(-1, -1, N, -1),
-                       self.act_enc(act.float())[:, :, None].expand(-1, -1, N, -1)], -1) + self.pos[:, :T]
+        parts = [tok.float(), prop.float()[:, :, None].expand(-1, -1, N, -1)]
+        if self.act_emb > 0:
+            parts.append(self.act_enc(act.float())[:, :, None].expand(-1, -1, N, -1))
+        x = torch.cat(parts, -1) + self.pos[:, :T]
+        if self.act_add is not None:
+            x = x + self.act_add(act.float())[:, :, None]
         x = x.reshape(B, T * N, -1)
         m = self._mask(T, x.device)
         for b in self.blocks:
@@ -415,7 +425,8 @@ def load_dino_wm(run_dir, device="cuda"):
     ck = torch.load(run_dir / "dino_wm.pt", map_location=device, weights_only=False)
     if ck["args"].get("arch") == "dino3":
         wm = DinoWM3(depth=int(ck["args"].get("depth", 6)), margin_std=bool(ck["args"].get("margin_std", False)),
-                     margin_head=ck["args"].get("margin_head", "mean")).to(device)
+                     margin_head=ck["args"].get("margin_head", "mean"),
+                     act_emb=int(ck["args"].get("act_emb", 10)), act_add=bool(ck["args"].get("act_add", False))).to(device)
         wm.img_src = int(ck["args"].get("img_src", 128))  # stored frame resolution the encoder reads
         wm.load_state_dict(ck["model"]); wm.eval()
         p = run_dir / "margin_scale.json"

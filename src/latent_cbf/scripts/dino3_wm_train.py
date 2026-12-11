@@ -66,6 +66,42 @@ def encode_cached(dirs, enc, norm, cache_dir: pathlib.Path, chunk=256):
                 keys=[k for _, k in json.load(open(d / "refs.json"))])
 
 
+class CatRows:
+    """Row-concatenation of several token memmaps (one cache per data directory) without copying them. Supports the
+    two access patterns used here: a slice inside one part (training windows never cross an episode, so never a part)
+    and a sorted integer index array (margin batches / validation frames)."""
+
+    def __init__(self, parts):
+        self.parts = parts
+        self.off = np.cumsum([0] + [len(t) for t in parts])
+        self.shape = (int(self.off[-1]), *parts[0].shape[1:]); self.dtype = parts[0].dtype
+
+    def __len__(self):
+        return self.shape[0]
+
+    def __getitem__(self, idx):
+        if isinstance(idx, slice):
+            j = int(np.searchsorted(self.off, idx.start, "right")) - 1
+            assert idx.stop <= self.off[j + 1], "slice crosses two cached directories"
+            return self.parts[j][idx.start - self.off[j]:idx.stop - self.off[j]]
+        idx = np.asarray(idx); part = np.searchsorted(self.off, idx, "right") - 1
+        out = np.empty((len(idx), *self.shape[1:]), self.dtype)
+        for j in np.unique(part):
+            m = part == j
+            out[m] = self.parts[j][idx[m] - self.off[j]]
+        return out
+
+
+def encode_cached_per_dir(dirs, enc, norm, cache_dir: pathlib.Path):
+    """encode_cached for each entry separately (so adding a directory only encodes that one), joined in order. An entry
+    "A,B" is one cache over both directories (= the cache an earlier run made with --train-dirs A B)."""
+    ds = [encode_cached(d.split(","), enc, norm, cache_dir) for d in dirs]
+    off = np.cumsum([0] + [len(d["fail"]) for d in ds])
+    return dict(tok=CatRows([d["tok"] for d in ds]), **{k: np.concatenate([d[k] for d in ds]) for k in ("mean", "prop", "act", "fail")},
+                eps=[(s + o, L) for d, o in zip(ds, off) for s, L in d["eps"]],
+                refs=[r for d in ds for r in d["refs"]], keys=[k for d in ds for k in d["keys"]])
+
+
 def keep_episodes(data, manifest):
     """Restrict a cached dataset to the episodes listed in manifest["keep"] ([path, key] pairs, paths normalised).
     The cache itself is unchanged; dropped episodes' frames are marked in data["dropped"]."""
@@ -125,21 +161,33 @@ def main():
     ap.add_argument("--margin-val-frames", type=int, default=4096)
     ap.add_argument("--img-src", type=int, default=128, help="stored frame size the encoder reads (256: native renders)")
     ap.add_argument("--margin-only", action="store_true", help="load --out/dino_wm.pt and only (re)train the margin head")
+    ap.add_argument("--seed", type=int, default=0, help="torch / numpy seed (init, batch sampling)")
+    ap.add_argument("--init-from", type=pathlib.Path, default=None,
+                    help="fine-tune: start the predictor from <dir>/dino_wm.pt (keeps its proprio normalisation; fresh margin head)")
+    ap.add_argument("--cache-per-dir", action="store_true",
+                    help="one token cache per --train-dirs / --val-dirs entry (new directories only encode themselves; "
+                         "'A,B' = one cache for A and B together)")
     ap.add_argument("--margin-exclude", nargs="+", default=[],
                     help="train the margin head without the trajectories whose file path contains any of these strings "
                          "(e.g. drop_regrasp filter_cbf branch_); the world model's data / cache are unchanged")
     ap.add_argument("--episode-keep", type=pathlib.Path, default=None,
                     help="json manifest {'keep': [[path, key], ...]}: train / validate the world model AND the margin on "
                          "these episodes only (the token cache is still built over all of --train-dirs / --val-dirs)")
+    ap.add_argument("--act-emb", type=int, default=10,
+                    help="width of the action embedding concatenated to every patch (paper: 10; 0 = none)")
+    ap.add_argument("--act-add", action="store_true",
+                    help="also add an MLP projection of the action (to the full token width) to every patch token "
+                         "(action-strength test, not the paper)")
     a = ap.parse_args()
     a.out.mkdir(parents=True, exist_ok=True)
     a.arch, a.margin_pool = "dino3", a.margin_head
     json.dump({k: str(v) for k, v in vars(a).items()}, open(a.out / "args.json", "w"), indent=1)
     dev = "cuda"
-    torch.manual_seed(0); np.random.seed(0)
+    torch.manual_seed(a.seed); np.random.seed(a.seed)
     norm = ActionNormalizer.load(a.action_norm); norm.save(a.out / "action_norm.json")
     enc = Dino3Encoder(dev, src_size=a.img_src)
-    tr = encode_cached(a.train_dirs, enc, norm, a.cache_dir); va = encode_cached(a.val_dirs, enc, norm, a.cache_dir)
+    ec = encode_cached_per_dir if a.cache_per_dir else encode_cached
+    tr = ec(a.train_dirs, enc, norm, a.cache_dir); va = ec(a.val_dirs, enc, norm, a.cache_dir)
     del enc; torch.cuda.empty_cache()
     if a.episode_keep:
         tr, va = keep_episodes(tr, a.episode_keep), keep_episodes(va, a.episode_keep)
@@ -147,7 +195,8 @@ def main():
               f"val {len(va['eps'])} episodes", flush=True)
     print(f"train frames {len(tr['fail'])} ({tr['fail'].mean():.1%} failure), val frames {len(va['fail'])}", flush=True)
 
-    wm = DinoWM3(depth=a.depth, margin_std=a.margin_std, margin_head=a.margin_head).to(dev)
+    wm = DinoWM3(depth=a.depth, margin_std=a.margin_std, margin_head=a.margin_head,
+                 act_emb=a.act_emb, act_add=a.act_add).to(dev)
     ck_path = a.out / "dino_wm.pt"
     log = open(a.out / "log.jsonl", "a")
     save = lambda step: torch.save(dict(model=wm.state_dict(), args=vars(a), step=step), ck_path)
@@ -158,10 +207,17 @@ def main():
         missing, unexpected = wm.load_state_dict(sd, strict=False)
         assert not unexpected and all(k.startswith("margin.") for k in missing), (missing, unexpected)
     else:
-        kp = tr["prop"][~tr["dropped"]] if "dropped" in tr else tr["prop"]
-        wm.prop_mean.copy_(torch.from_numpy(kp.mean(0))); wm.prop_std.copy_(torch.from_numpy(kp.std(0) + 1e-6))
-        act_params = list(wm.act_enc.parameters())
-        dyn_params = [p for n, p in wm.named_parameters() if not n.startswith(("margin.", "act_enc."))]
+        if a.init_from:
+            sd = {k: v for k, v in torch.load(a.init_from / "dino_wm.pt", map_location=dev, weights_only=False)["model"].items()
+                  if not k.startswith("margin.")}
+            missing, unexpected = wm.load_state_dict(sd, strict=False)
+            assert not unexpected and all(k.startswith("margin.") for k in missing), (missing, unexpected)
+            print(f"fine-tuning from {a.init_from}/dino_wm.pt", flush=True)
+        else:
+            kp = tr["prop"][~tr["dropped"]] if "dropped" in tr else tr["prop"]
+            wm.prop_mean.copy_(torch.from_numpy(kp.mean(0))); wm.prop_std.copy_(torch.from_numpy(kp.std(0) + 1e-6))
+        act_params = [p for n, p in wm.named_parameters() if n.startswith(("act_enc.", "act_add."))]
+        dyn_params = [p for n, p in wm.named_parameters() if not n.startswith(("margin.", "act_enc.", "act_add."))]
         opt = torch.optim.AdamW([dict(params=dyn_params, lr=a.lr), dict(params=act_params, lr=a.act_lr)], weight_decay=0.01)
         warm = 1000
         sched = torch.optim.lr_scheduler.LambdaLR(opt, lambda s: min(1.0, (s + 1) / warm))

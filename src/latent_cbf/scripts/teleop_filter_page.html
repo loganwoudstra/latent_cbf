@@ -50,6 +50,8 @@
   details[open] summary { margin-bottom: 8px; }
   .filterbtn { width: 100%; font-size: 18px; font-weight: 700; padding: 10px; border-radius: 8px; border: 0; cursor: pointer; color: #fff; }
   .filterbtn.on { background: var(--on); } .filterbtn.off { background: var(--off); }
+  .policybtn { margin-top: 6px; font-size: 15px; padding: 8px; }
+  .policybtn.on { background: #6d4bd8; } .policybtn.off { background: #3a434f; }
   .row { display: flex; gap: 8px; align-items: center; margin-top: 8px; }
   .row label { color: var(--muted); min-width: 50px; font-size: 13px; }
   .row input[type=range] { flex: 1; min-width: 0; }
@@ -139,6 +141,7 @@
   <aside class="side">
     <div class="card">
       <button class="filterbtn on" id="filterbtn">FILTER ON</button>
+      <button class="filterbtn policybtn off" id="policybtn" title="The diffusion policy drives the robot; stick, gripper and pause input is ignored (resets and the filter still work)">DIFFUSION POLICY OFF</button>
       <div class="row"><label>Filter</label>
         <select id="mode"><option value="cbf">CBF</option><option value="lr">Least restrictive</option></select></div>
       <div class="row"><label>α (CBF)</label><input type="range" id="alpha" min="0.5" max="0.99" step="0.01"><span class="val" id="alphav"></span></div>
@@ -165,6 +168,7 @@
         <kbd>R stick ↔ · Q E</kbd><span>rotate</span>
         <kbd>R2 · Space</kbd><span>open / close gripper</span>
         <kbd>B · G</kbd><span>filter on / off</span>
+        <kbd>A · O</kbd><span>diffusion policy drives on / off</span>
         <kbd>I</kbd><span>imagination preview on / off</span>
       </div>
     </details>
@@ -175,7 +179,8 @@ const $ = id => document.getElementById(id);
 const post = (path, body) => fetch(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }).catch(() => {});
 const event = e => post("/event", e);
 
-let grip = false, speed = 0.6, state = null, lastReset = -1;
+let grip = false, speed = 0.6, state = null, lastSync = -1;
+const policyOn = () => !!(state && state.policy_on);
 // horizontal stick direction flips (default: left / right mirrored relative to the front camera); remembered per browser
 const load = (k, d) => { try { const v = localStorage.getItem(k); return v == null ? d : v === "1"; } catch (e) { return d; } };
 const save = (k, v) => { try { localStorage.setItem(k, v ? "1" : "0"); } catch (e) {} };
@@ -188,13 +193,14 @@ addEventListener("keydown", e => {
   if (e.target.tagName === "INPUT" || e.target.tagName === "SELECT") return;
   const k = e.key.toLowerCase();
   if (!e.repeat) {
-    if (k === " ") { grip = !grip; e.preventDefault(); }
+    if (k === " ") { if (!policyOn()) grip = !grip; e.preventDefault(); }
     else if (k === "g") event({ type: "filter" });
+    else if (k === "o") event({ type: "policy" });
     else if (k === "1") event({ type: "reset", init: "above_closed" });
     else if (k === "2") event({ type: "reset", init: "above_open" });
     else if (k === "3") event({ type: "reset", init: "free" });
-    else if (k === "p") event({ type: "pause" });
-    else if (k === "i") event({ type: "imag" });
+    else if (k === "p") { if (!policyOn()) event({ type: "pause" }); }
+    else if (k === "i") { if (!policyOn()) event({ type: "imag" }); }
   }
   keys.add(k);
 });
@@ -209,21 +215,25 @@ function readInput() {
   mx += kb("d", "a"); my += kb("w", "s"); mz += kb("r", "f"); yaw += kb("q", "e");
   const pads = navigator.getGamepads ? [...navigator.getGamepads()].filter(Boolean) : [];
   const gp = pads[0];
-  $("pad").textContent = gp ? "gamepad: " + gp.id.slice(0, 40) : "no gamepad: press any button on it, or use the keyboard";
-  $("pad").className = "pad" + (gp ? " ok" : "");
+  if (!policyOn()) {
+    $("pad").textContent = gp ? "gamepad: " + gp.id.slice(0, 40) : "no gamepad: press any button on it, or use the keyboard";
+    $("pad").className = "pad" + (gp ? " ok" : "");
+  }
   if (gp) {
     mx += dz(gp.axes[0] || 0); my -= dz(gp.axes[1] || 0);
     mz -= dz(gp.axes[3] || 0); yaw -= dz(gp.axes[2] || 0);
     // R2 (button 7) is analog on most pads: count it as pressed past half travel
     const pressed = i => gp.buttons[i] && (gp.buttons[i].pressed || gp.buttons[i].value > 0.5);
     const edge = i => { const p = pressed(i), was = prevButtons[i]; prevButtons[i] = p; return p && !was; };
-    if (edge(7)) grip = !grip;
+    if (edge(7) && !policyOn()) grip = !grip;
     if (edge(1)) event({ type: "filter" });
+    if (edge(0)) event({ type: "policy" });
     if (edge(2)) event({ type: "reset", init: "above_closed" });
     if (edge(3)) event({ type: "reset", init: "above_open" });
     if (edge(9)) event({ type: "reset", init: "free" });
-    if (edge(8)) event({ type: "pause" });
+    if (edge(8) && !policyOn()) event({ type: "pause" });
   }
+  if (policyOn()) return [0, 0, 0, 0];  // the policy drives: controller motion is ignored
   const c = v => Math.max(-1, Math.min(1, v));
   if (flipX) mx = -mx;
   if (flipY) my = -my;
@@ -234,6 +244,7 @@ setInterval(() => post("/cmd", { move: readInput(), grip, speed }), 50);  // 20 
 
 // ---------------------------------------------------------------- controls
 $("filterbtn").onclick = () => event({ type: "filter" });
+$("policybtn").onclick = () => event({ type: "policy" });
 $("mode").onchange = e => event({ type: "mode", mode: e.target.value });
 $("alpha").oninput = e => { $("alphav").textContent = (+e.target.value).toFixed(2); };
 $("alpha").onchange = e => event({ type: "alpha", value: +e.target.value });
@@ -318,6 +329,10 @@ async function poll() {
     const s = state.status || {};
     const fb = $("filterbtn"); fb.className = "filterbtn " + (state.filter_on ? "on" : "off");
     fb.textContent = state.filter_on ? "FILTER ON" : "FILTER OFF";
+    const pb = $("policybtn"); pb.style.display = state.policy_available ? "" : "none";
+    pb.className = "filterbtn policybtn " + (state.policy_on ? "on" : "off");
+    pb.textContent = state.policy_on ? "DIFFUSION POLICY DRIVING" : "DIFFUSION POLICY OFF";
+    if (state.policy_on) { $("pad").textContent = "diffusion policy driving (" + state.policy_name + "): controller ignored except resets, filter (B · G) and policy (A · O)"; $("pad").className = "pad"; }
     if (document.activeElement !== $("mode")) $("mode").value = state.mode;
     if (document.activeElement !== $("alpha")) { $("alpha").value = state.alpha; $("alphav").textContent = state.alpha.toFixed(2); }
     $("sub").textContent = `world model ${state.wm} · ${state.mode === "cbf" ? "CBF α " + state.alpha.toFixed(2) + ", ε " + state.eps : "least restrictive, ε " + state.lr_eps}`;
@@ -346,7 +361,7 @@ async function poll() {
         ? `${who}, the model <b style="color:var(--warn)">predicts a spill at t+${im.first_neg}</b> (min l ${fmt(im.min_l, 2)}, min V ${fmt(im.min_v, 2)})`
         : `${who}, the model predicts <b style="color:var(--on)">no spill</b> in the next ${state.imag_h} steps (min l ${fmt(im.min_l, 2)}, min V ${fmt(im.min_v, 2)})`;
     }
-    if (state.reset_count !== lastReset) { lastReset = state.reset_count; grip = state.grip_cmd; }
+    if (state.grip_sync !== lastSync) { lastSync = state.grip_sync; grip = state.grip_cmd; }  // reset / policy hand-back
     drawPlot(state.history || []); drawAction(s);
   } catch (e) { $("sub").textContent = "server not reachable"; }
   setTimeout(poll, 100);

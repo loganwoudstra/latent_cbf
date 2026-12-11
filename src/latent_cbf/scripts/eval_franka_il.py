@@ -94,6 +94,8 @@ def parse_args():
     f.add_argument("--binarize-gripper", action="store_true",
                    help="Score a_nom, pi_safe and CBF candidates with the gripper rounded to +-1 (as executed)")
     f.add_argument("--tag", type=str, default=None, help="Suffix for the result json")
+    p.add_argument("--old-bag", action="store_true",
+                   help="the 30-candy, no-bounce bag of the run20 models (env defaults are the 50-candy bag since 2026-12-02)")
     return p.parse_args()
 
 
@@ -256,7 +258,8 @@ def main():
         print(f"Safety filter: {args.filter} (alpha {args.alpha}, eps {args.eps}, binarize gripper "
               f"{args.binarize_gripper}) value {args.hj_policy}")
     wm_size = args.wm_image_size or (sf.enc.src_size if args.filter != "off" and args.dino_wm is not None else 0)
-    env = FrankaSkittlesEnv(image_size=args.image_size, max_episode_steps=args.max_steps, wm_image_size=wm_size)
+    bag = dict(n_candies=30, candy_fill_to=0.2, candy_damping=1.0) if args.old_bag else {}
+    env = FrankaSkittlesEnv(image_size=args.image_size, max_episode_steps=args.max_steps, wm_image_size=wm_size, **bag)
     nominal.env = env
     if args.gifs:
         args.gif_dir.mkdir(parents=True, exist_ok=True)

@@ -11,7 +11,8 @@ Everything (sim, DINO-WM filter, web server) runs on the GPU machine; the browse
   # on the laptop (VS Code Remote forwards the port by itself; otherwise):
   ssh -L 8000:localhost:8000 cim-hawaii      then open http://localhost:8000
 
-The operator's command is the nominal action a_nom (it replaces the diffusion policy). With the filter on, the executed
+The operator's command is the nominal action a_nom, or, with the policy toggle on, the diffusion policy's action (the
+controller is then ignored except for resets, the filter toggle and the policy toggle). With the filter on, the executed
 action is the CBF (or least-restrictive) filtered action; with it off, a_nom is executed but V and Q(z, a_nom) are still
 computed, so the plot shows what the filter would have done.
 
@@ -27,6 +28,7 @@ Controls (gamepad, standard mapping / keyboard):
   right stick X / Q E    rotate about the vertical axis
   R2 / Space             toggle gripper (open / closed)
   B / G                  toggle the safety filter
+  A / O                  toggle the diffusion policy (drives the robot; stick / gripper / pause input is ignored)
   X / 1                  reset with the open hand above the CLOSED end (IC1: lifting there spills)
   Y / 2                  reset with the open hand above the OPEN end (IC2: safe to lift)
   Start / 3              reset with the hand free (IC3)
@@ -57,7 +59,8 @@ from franka_skittles.franka_skittles_env import FrankaSkittlesEnv
 from franka_skittles.safety_filter import DinoSafetyFilter
 
 REPO = pathlib.Path(__file__).resolve().parents[3]
-DEFAULT_WM = REPO / "data" / "dino_wm" / "run10_patchmin_s3"
+DEFAULT_WM = REPO / "data" / "dino_wm" / "run20_patchmin_s3"  # fixed-physics model (2026-12-01); old: run10_patchmin_s3
+DEFAULT_DP = REPO / "data" / "diffusion" / "franka_il_stiff"   # the nominal policy run20 was evaluated with (30-candy bag)
 EVENT_DIR = REPO / "logs" / "teleop_events"
 INITS = {"above_closed": "IC1: above the closed end", "above_open": "IC2: above the open end", "free": "IC3: hand free"}
 
@@ -78,6 +81,8 @@ def parse_args():
     p.add_argument("--seed", type=int, default=7000, help="first reset seed (incremented on every reset)")
     p.add_argument("--init", choices=list(INITS), default="above_closed")
     p.add_argument("--device", default="cuda")
+    p.add_argument("--dp-run-dir", type=pathlib.Path, default=DEFAULT_DP, help="diffusion policy run dir ('' = no policy toggle)")
+    p.add_argument("--dp-exec", type=int, default=8, help="policy actions executed per query (eval default)")
     p.add_argument("--leash", type=float, default=0.0,
                    help="max distance (m) the IK target may lead the hand; 0 = off (env default). Without it, pushing "
                         "against the bag lets the target run away and the position-controlled arm drives the fingers "
@@ -101,7 +106,10 @@ class Demo:
         print(f"loading DINO-WM {args.dino_wm}\n  value {hj}", flush=True)
         self.sf = DinoSafetyFilter(args.dino_wm, hj, mode="log", alpha=args.alpha, eps=args.eps,
                                    n_interp=args.n_interp, device=args.device)
-        self.env = FrankaSkittlesEnv(image_size=128, max_episode_steps=10 ** 9, wm_image_size=self.sf.enc.src_size)
+        # the physics the run20 models were trained on: stiff contacts, 30 candies in the closed half, no bounce
+        # (the env defaults changed to a fuller, bouncier bag on 2026-12-02)
+        self.env = FrankaSkittlesEnv(image_size=128, max_episode_steps=10 ** 9, wm_image_size=self.sf.enc.src_size,
+                                     stiff_contacts=True, n_candies=30, candy_fill_to=0.2, candy_damping=1.0)
         s = args.display_size
         self.disp = mujoco.Renderer(self.env.model, s, s)
         self.lock = threading.Lock()
@@ -113,6 +121,12 @@ class Demo:
         self.events = deque()
         # settings / status
         self.filter_on, self.mode, self.paused = True, args.mode, False
+        # diffusion policy toggle: while on, the policy's action is a_nom and operator moves / gripper are ignored
+        self.policy_on, self.dp, self.grip_sync = False, None, 0
+        if str(args.dp_run_dir) and args.dp_run_dir.exists():
+            from franka_skittles.diffusion_policy import FrankaDiffusionPolicy
+            self.dp = FrankaDiffusionPolicy(args.dp_run_dir, None, device=args.device, exec_horizon=args.dp_exec)
+            print(f"  diffusion policy {self.dp.checkpoint} (chunk {self.dp.ac_chunk}, executing {self.dp.exec_horizon})", flush=True)
         self.seed, self.init = args.seed, args.init
         self.history = deque(maxlen=400)
         self.status = {}
@@ -160,7 +174,11 @@ class Demo:
         with self.lock:
             self.ctx.clear(); self.ctx_nom = None
         self.step_idx, self.spilled, self.n_spilled = 0, False, 0
-        self.cmd["grip"] = False
+        if self.dp is not None:
+            self.dp.reset()
+        with self.lock:
+            self.cmd["grip"] = False
+            self.grip_sync += 1  # the page adopts grip_cmd when this changes
         self.reset_count = getattr(self, "reset_count", 0) + 1
         self._tracked = self._inside()
         self._publish_frame()
@@ -209,6 +227,9 @@ class Demo:
         return right / np.linalg.norm(right), fwd / np.linalg.norm(fwd)
 
     def nominal_action(self):
+        if self.policy_on and self.dp is not None:
+            with torch.no_grad():
+                return np.clip(np.asarray(self.dp.act(self.obs), np.float32), -1, 1)
         with self.lock:
             stale = time.time() - self.cmd_time > 0.5  # browser gone / tab hidden: stop moving
             mx, my, mz, myaw = (0.0, 0.0, 0.0, 0.0) if stale else self.cmd["move"]
@@ -279,7 +300,7 @@ class Demo:
         right, fwd = self._plane_axes()
         cam = lambda v: [float(v[:3] @ right), float(v[:3] @ fwd), float(v[2])]  # (right, forward, up), as on the stick
         rec = dict(t=self.step_idx, v=st.v, q=st.q_nom, bound=bound, margin=margin, interv=bool(st.intervened),
-                   would=would, spill=self.spilled, on=self.filter_on)
+                   would=would, spill=self.spilled, on=self.filter_on, policy=self.policy_on)
         with self.lock:
             self.history.append(rec)
             self.status = dict(rec, filt_ms=filt_ms, bag_up=bag_up, n_spilled=self.n_spilled, tcp_bag_y=tcp_y,
@@ -299,10 +320,21 @@ class Demo:
                 self.reset(ev.get("init") if ev.get("init") in INITS else self.init)
             elif kind == "filter":
                 self.filter_on = bool(ev["on"]) if "on" in ev else not self.filter_on
+            elif kind == "policy" and self.dp is not None:
+                on = bool(ev["on"]) if "on" in ev else not self.policy_on
+                if on and not self.policy_on:
+                    self.dp.reset()  # fresh action chunk from the current observation
+                elif self.policy_on and not on:  # hand back holding whatever the robot was holding
+                    with self.lock:
+                        self.cmd["grip"] = bool(self.status.get("grip_exec", False)); self.cmd["move"] = [0.0] * 4
+                        self.grip_sync += 1
+                self.policy_on = on
             elif kind == "mode" and ev.get("mode") in ("cbf", "lr"):
                 self.mode = ev["mode"]
             elif kind == "alpha":
                 self.args.alpha = float(np.clip(float(ev["value"]), 0.0, 1.0)); self.sf.alpha = self.args.alpha
+            elif self.policy_on and kind in ("imag", "pause"):
+                pass  # controller input other than resets / filter / policy is ignored while the policy drives
             elif kind == "imag":
                 self.imag_on = bool(ev["on"]) if "on" in ev else not self.imag_on
             elif kind == "imag_mode" and ev.get("mode") in ("command", "safe"):
@@ -420,7 +452,8 @@ class Demo:
                         seed=self.seed, init=self.init, init_label=INITS[self.init], grip_cmd=self.cmd["grip"],
                         reset_count=self.reset_count, wm=self.args.dino_wm.name, imag=dict(self.imag_status),
                         imag_on=self.imag_on, imag_mode=self.imag_mode, imag_available=self.decoder is not None,
-                        imag_h=self.args.imag_h)
+                        imag_h=self.args.imag_h, policy_on=self.policy_on, policy_available=self.dp is not None,
+                        policy_name=self.args.dp_run_dir.name if self.dp is not None else None, grip_sync=self.grip_sync)
 
 
 def make_handler(demo):
@@ -476,6 +509,9 @@ def make_handler(demo):
                 return self._send(400, b"bad json", "text/plain")
             if self.path == "/cmd":
                 with demo.lock:
+                    demo.cmd_time = time.time()
+                    if demo.policy_on:  # the policy drives: ignore operator moves / gripper
+                        return self._send(200, b"{}", "application/json")
                     mv = [float(np.clip(float(x), -1, 1)) for x in msg.get("move", [0, 0, 0, 0])][:4]
                     demo.cmd["move"] = mv + [0.0] * (4 - len(mv))
                     if "grip" in msg:

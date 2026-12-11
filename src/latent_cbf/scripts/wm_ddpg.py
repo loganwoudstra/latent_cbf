@@ -323,6 +323,10 @@ if __name__ == "__main__":
     parser.add_argument("--dp-run-dir", type=str, default=str(DIFFUSION_DIR / "franka_il"))
     parser.add_argument("--dataset-dirs", nargs="+", default=[str(TRAJS_DIR / "franka_skittles_wm")])
     parser.add_argument("--dp-prob", type=float, default=0.5, help="Fraction of imagined episodes replaying the nominal chunk")
+    parser.add_argument("--dp-shift-prob", type=float, default=0.0,
+                        help="DINO-WM: fraction of DP-replay episodes whose chunk is shifted along the bag / vertically (diverse actions)")
+    parser.add_argument("--data-act-prob", type=float, default=0.0,
+                        help="DINO-WM: fraction of imagined episodes replaying the trajectory's own recorded actions (diverse actions)")
     parser.add_argument("--episode-keep", type=str, default=None,
                         help="json manifest {'keep': [[path, key], ...]}: start imagined episodes from these trajectories only")
     parser.add_argument("--margin-scale", type=float, default=1.0,
@@ -360,6 +364,8 @@ if __name__ == "__main__":
         config.dataset_dirs = args.dataset_dirs
         config.episode_keep = args.episode_keep
         config.dp_prob = args.dp_prob
+        config.dp_shift_prob = args.dp_shift_prob
+        config.data_act_prob = args.data_act_prob
         config.imag_episode_len = args.imag_len
         config.binarize_gripper = args.binarize_gripper
         config.margin_scale = args.margin_scale

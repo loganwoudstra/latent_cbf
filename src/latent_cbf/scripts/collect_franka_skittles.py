@@ -51,7 +51,7 @@ import numpy as np
 from configs.paths import TRAJS_DIR
 from franka_skittles.trajectory_io import EpisodeRecorder, write_episode, write_footer, write_header
 
-MODES = ("safe", "unsafe", "random", "probe", "random_actions", "drop_regrasp", "redirect")
+MODES = ("safe", "unsafe", "random", "probe", "random_actions", "drop_regrasp", "redirect", "steer")  # append only: indices / RNG draws of older modes unchanged
 
 
 def parse_args(argv=None):

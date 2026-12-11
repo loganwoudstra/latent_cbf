@@ -170,5 +170,15 @@ logs/
 # Personal notes (machine setup, IPs)
 notes.md
 
-*.pdf
+Nakamura et al. - 2025 - How to Train Your Latent Control Barrier Function Smooth Safety Filtering Under Hard-to-Model Const.pdf
 CLAUDE.md
+
+# LaTeX build files (report/)
+report/*.aux
+report/*.log
+report/*.bbl
+report/*.blg
+report/*.out
+report/*.synctex.gz
+report/*.fdb_latexmk
+report/*.fls

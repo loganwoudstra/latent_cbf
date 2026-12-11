@@ -11,7 +11,7 @@ from typing import Dict, List
 
 import numpy as np
 
-ENV_ATTRS = ("image_size", "wm_image_size", "n_candies", "candy_radius", "bag_size", "max_episode_steps", "max_pos_step",
+ENV_ATTRS = ("image_size", "wm_image_size", "n_candies", "candy_radius", "candy_fill_to", "candy_damping", "bag_size", "max_episode_steps", "max_pos_step",
              "max_rot_step", "bag_pos_noise", "bag_yaw_range", "hand_yaw_noise", "hand_tilt_noise",
              "hand_start_pos")
 
@@ -74,8 +74,10 @@ def write_header(f, config: Dict, env, controller_attrs: Dict):
     env_g = meta.create_group("environment")
     env_g.attrs["name"] = "FrankaSkittlesEnv"
     env_g.attrs["control_dt"] = env.n_substeps * env.model.opt.timestep
-    for k in ENV_ATTRS:
+    for k in ENV_ATTRS:  # files collected before 2026-12-02 lack candy_fill_to / candy_damping (= 0.2 / 1.0)
         env_g.attrs[k] = getattr(env, k)
+    # physics version: files without this attribute were collected with the old soft contacts
+    env_g.attrs["stiff_contacts"] = bool(getattr(env, "stiff_contacts", False))
     ctrl = meta.create_group("controller")
     for k, v in controller_attrs.items():
         ctrl.attrs[k] = v
