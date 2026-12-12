@@ -15,7 +15,7 @@
 \newcommand{\note}[1]{\textcolor{blue}{[#1]}}
 
 \title{World Models for Safe Control: Learning Control Barrier Functions in Latent Space}
-% alt: Latent Safety Filters from DINO World Models: A Replication and Failure Analysis
+% alt: Latent Safety Filters from DINO World Models: A Reproduction and Failure Analysis
 
 \author{\IEEEauthorblockN{Logan Woudstra}
 \IEEEauthorblockA{COMP 765 Final Report -- Fall 2026}}
@@ -26,50 +26,83 @@
 \pagestyle{plain}
 
 \begin{abstract}
-\note{$\sim$150 words}
-\begin{itemize}
-  \item Problem: safety filters for vision-based manipulation, where failure (spilling) is hard to specify in state space
-  \item Approach: replicate Latent CBF~\cite{nakamura2025latentcbf}: DINO-WM + learned failure margin + HJ value in imagination + CBF filter
-  \item Setting: MuJoCo Franka ``Skittles bag'' task, diffusion-policy nominal
-  \item Headline: filter cuts spills (IC1 61\% $\rightarrow$ 14\%) but mostly by blocking (stalls), not steering to the open end
-  \item Diagnosis: the world model under-reacts to along-bag actions ($\sim$40\% of real); those actions are out of distribution near the bag
-  \item One-line takeaway for world-model design
-\end{itemize}
+Safety filters for visuomotor policies must handle failures that are easy to recognise in images but hard to specify
+as constraints on the robot's state.
+LatentCBF addresses this by learning a failure margin and a Hamilton--Jacobi safety value in the latent space of a
+DINO-based world model, and using the value as a control barrier function that minimally steers a diffusion policy
+toward safe and successful behaviour.
+Since code for its manipulation experiments is not available, we reproduce the method from its description on a
+simulated version of its main task, in which a robot must lift a bag of candies without spilling them.
+The reproduced filter reduces spills substantially (from 61\% to 14\% when the policy grasps the unsafe end), but
+converts them into stalls rather than successes, behaving much like a simple switching filter.
+Analysing each component, we find that frozen DINOv3 features encode spills as well as a task-specific encoder, but the
+world model loses this information when imagining the future and under-reacts to the actions needed to redirect the
+grasp.
+As a result, the learned value is nearly flat in the steering direction.
 \end{abstract}
 
 \section{Introduction}
+Visuomotor policies trained through imitation learning can perform complex manipulation tasks directly from camera images, but offer no guarantee of safety.
+For many manipulation tasks, the failures we care about are also difficult to specify by hand.
+For example, when lifting an open bag of candies, a spill depends on how the bag is grasped and how it tilts, which is easy to recognise in an image but hard to express as an explicit constraint defined in terms of the robot's observable state.
+
+World models (WMs) offer a way around this problem.
+Rather than specifying failures in state space, a failure classifier can be learned on the WM's latent representation of images, and the WM can then serve as a training environment in which a safety value function is learned by imagining future outcomes.
+Building on this idea, Nakamura et al.~\cite{nakamura2025latentcbf} propose LatentCBF, which learns a smooth failure margin on top of a DINO-based WM, trains a safety value with Hamilton--Jacobi reachability entirely in imagination, and uses it as a control barrier function (CBF) to filter the actions of a diffusion policy.
+
+Their main experiment uses a Franka arm to pick up and lift a bag of Skittles that is open at one end.
+Lifting the bag by its open end keeps the candies inside, while lifting it by its closed end tips the opening downward and spills them.
+The nominal diffusion policy is deliberately trained on demonstrations of both grasps, so depending on where it starts, it may choose the unsafe closed end.
+A useful safety filter should therefore not only stop an unsafe lift, but redirect the policy toward the open end so that the task can still be completed.
+Their key claim is that, unlike a least-restrictive filter that simply blocks unsafe actions, the latent CBF minimally steers the nominal policy toward behaviour that is both safe and successful.
+On hardware, when the policy consistently grasps the bag from its closed end, the filter turns every spill into a successful lift, and across all initial conditions it reaches 80\% success compared to 38\% for a least-restrictive filter.
+
+The authors only release code for a simulated 2D navigation example, and not for the manipulation experiments that support this claim.
+We therefore reproduce the method from its description, on a simulated version of the bag-lifting task in MuJoCo, following the paper's architecture, data composition and hyperparameters where they are specified.
+We find that the filter substantially reduces spills, but converts them into stalls rather than successes, and in our setting behaves much like a least-restrictive filter.
+To understand why, we analyse each component of the pipeline, and find that the bottleneck lies in the WM's response to actions rather than in the frozen encoder or the failure margin.
+
+Our contributions are as follows:
 \begin{itemize}
-  \item Motivation: safety for visuomotor policies; failures defined from images, not hand-written constraints
-  \item World models as the ``training environment'' for safety: margin on latents, HJ reachability in imagination
-  \item The paper's claim~\cite{nakamura2025latentcbf}: the latent CBF does not just block unsafe actions (as a least-restrictive / switching filter does) but minimally steers the nominal policy toward safe \emph{and} successful behaviour
-  \begin{itemize}
-    \item hardware evidence: IC1 (policy always grasps the closed end) 100\% fail $\rightarrow$ 100\% success; aggregate success 80\% vs.\ 38\% for least restrictive, which mostly stalls (Table~\ref{tab:main})
-  \end{itemize}
-  \item Our question: does this reproduce, and what about the world model makes it work or fail?
-  \item Contributions:
-  \begin{itemize}
-    \item open simulated replication (task, data pipeline, DINO-WM, HJ-DDPG, CBF filter) (Sec.~\ref{sec:impl}, Sec.~\ref{sec:res-rep})
-    \item DINO-WM vs.\ DreamerV3 ablation (Sec.~\ref{sec:res-rep})
-    \item probing analysis: what frozen DINO features encode vs.\ what imagination keeps (Sec.~\ref{sec:analysis})
-    \item diagnosis of missing steering: action-response tests, data scaling, action-conditioning ablations (Sec.~\ref{sec:analysis})
-  \end{itemize}
+  \item A reproduction of LatentCBF in simulation, including the task, data collection, WM, margin, value and filter, with an ablation replacing DINO-WM by DreamerV3.
+  \item An analysis showing that frozen DINOv3 features encode failures as well as a task-specific encoder, but that the WM loses this information when imagining future states.
+  \item A diagnosis of the missing steering behaviour, with findings that the WM under-reacts to certain actions, so the learned value is nearly flat in the direction the filter would need to steer.
 \end{itemize}
 
 \section{Related Work}
 \subsection{Latent World Models}
-\begin{itemize}
-  \item Dreamer / RSSM~\cite{hafner2023dreamerv3}; DINO-WM~\cite{zhou2024dinowm} (frozen pretrained features + ViT predictor); others (TD-MPC, IRIS, Genie)
-\end{itemize}
-\subsection{Safety Filters}
-\begin{itemize}
-  \item CBFs~\cite{ames2019cbf}, HJ reachability~\cite{bansal2017hj},
-  \item Learned / neural CBFs; safety in latent space~\cite{nakamura2025latentcbf, nakamura2025generalizing}
-\end{itemize}
+WMs learn the dynamics of an environment so that an agent can predict the outcome of its actions without
+interacting with the real system.
+Dreamer~\cite{hafner2019dreamer, hafner2023dreamerv3} learns a recurrent state-space model with an encoder trained
+jointly through image reconstruction, and trains a policy entirely on imagined latent rollouts, while collecting new
+data online with the current policy.
+DINO-WM~\cite{zhou2024dinowm} instead keeps a pretrained DINO encoder frozen and trains only a transformer predictor on
+its patch embeddings from an offline dataset, avoiding reconstruction and enabling zero-shot planning.
+The latent CBF pipeline we reproduce builds on DINO-WM, and we use DreamerV3 as an ablation of this choice.
+
+\subsection{Hamilton--Jacobi Reachability and Control Barrier Functions}
+HJ reachability~\cite{bansal2017hj} computes the set of states from which a system can be kept away from failure, along
+with a value function whose sign certifies safety, but classical grid-based solvers scale poorly beyond a few state
+dimensions.
+Fisac et al.~\cite{fisac2019bridging} introduced a discounted safety Bellman equation that allows this value function to
+be learned with reinforcement learning, making reachability applicable to high-dimensional systems.
+Control barrier functions \cite{ames2019cbf} instead enforce safety by constraining how fast a barrier function may
+decrease, and are typically used as a minimally invasive filter that modifies a nominal action only as much as needed.
+Since hand-designing a barrier function is difficult for complex systems, many works learn it from data, often composed of expert demonstrations~\cite{robey2020learningcbf}.
+Both approaches can be viewed as safety filters that monitor and correct a nominal policy~\cite{hsu2023safetyfilter},
+differing mainly in whether they intervene by switching to a fallback or by smoothly modifying the action.
+A least-restrictive (switching) filter executes the nominal action whenever its predicted safety value is above a threshold, and otherwise replaces it entirely with the action of a fallback safety policy.
+
+\subsection{Latent Safety Filtering}
+The approaches above assume a known state and a hand-specified failure set, which is unrealistic for vision-based
+manipulation tasks such as spilling.
+Nakamura et al.~\cite{nakamura2025generalizing} instead learn a failure classifier in the latent space of a WM
+and compute the HJ value entirely in imagination, yielding a safety filter that operates from images.
+Their follow-up work, LatentCBF~\cite{nakamura2025latentcbf}, which we attempt to reproduce, makes the margin function smooth
+through a gradient penalty and turns the learned value into a CBF, so that the filter minimally steers a visuomotor
+policy rather than switching to a fallback.
 
 \section{Background: The Latent CBF Pipeline}
-In this section, we outline the LatentCBF pipeline introduced in \cite{nakamura2025latentcbf}.
-Here, we only dicuss the method as described in the original paper, with our own implementation choices and deviations being detailed in Section \ref{sec:impl}.
-Figure~\ref{fig:pipeline} demonstrates the pipeline in its entirety.
 
 \begin{figure*}[t]
   \centering
@@ -94,7 +127,7 @@ Figure~\ref{fig:pipeline} demonstrates the pipeline in its entirety.
     \draw[->] (dp.east) -| node[pos=0.25, above, font=\scriptsize] {nominal action chunks} (hj.north);
     % ---- deployment
     \draw[dashed, gray] (-1.4, -3.25) -- (14.6, -3.25);
-    \node[stage] at (-1.4, -3.55) {(b) Deployment (no world model)};
+    \node[stage] at (-1.4, -3.55) {(b) Deployment (no WM)};
     \node[box] (obs) at (0, -4.6) {Cameras + proprio\\ $o_t$, $s_t$};
     \node[box] (enc) at (3.6, -4.6) {DINOv3\\ \scriptsize frozen};
     \node[box] (dp2) at (7.5, -4.6) {Diffusion policy};
@@ -108,13 +141,16 @@ Figure~\ref{fig:pipeline} demonstrates the pipeline in its entirety.
     \draw[->] (robot.west) -| node[pos=0.25, below, font=\scriptsize] {next observation $o_{t+1}$, $s_{t+1}$} (obs.south);
     \draw[->, densely dotted] ([xshift=8mm]hj.south) -- node[pos=0.25, right, font=\scriptsize] {$Q$, $\pi_\text{safe}$} ([xshift=8mm]cbf.north);
   \end{tikzpicture}
-  \caption{Latent CBF pipeline~\cite{nakamura2025latentcbf}. (a) A diffusion policy is trained on demonstrations; the world model is trained on a
+  \caption{Latent CBF pipeline~\cite{nakamura2025latentcbf}. (a) A diffusion policy is trained on demonstrations; the WM is trained on a
   mixed dataset that includes the policy's rollouts; a failure margin is learned on its tokens; and a safety value is
   trained by DDPG on imagined rollouts. (b) At run time only the frozen encoder, the value and the nominal policy are
   used: the filter returns the action closest to the nominal one that satisfies the CBF constraint (solved over a
   set of candidate actions), and falls back to $\pi_\text{safe}$ if no candidate does.}
   \label{fig:pipeline}
 \end{figure*}
+In this section, we outline the LatentCBF pipeline introduced in \cite{nakamura2025latentcbf}.
+Here, we only dicuss the method as described in the original paper, with our own implementation choices and deviations being detailed in Section \ref{sec:impl}.
+Figure~\ref{fig:pipeline} demonstrates the pipeline in its entirety.
 
 \subsection{Offline Dataset}
 Training the various components of a LatentCBF filter requires an offline dataset, 
@@ -123,13 +159,7 @@ The first is human teleoperated (or scripted) data that covers successful and sa
 This data is then used to train a diffusion policy \cite{chi2023diffusion}, which serves as a nominal base policy.
 The second source of data is trajectories of varying levels of expertise generated by different checkpoints of the diffusion policy.
 
-\subsection{DINO World Model}
-For the WM, DINO World Model \cite{zhou2024dinowm} (DINO-WM) is used.
-This architecture uses frozen pretrained patch tokens from DINOv3~\cite{simeoni2025dinov3} as the latent-space embedding of frames.
-Using the offline dataset, a ViT predictor learns to map an action, proprioeceptive state, and history of the past 3 patch embeddings to the proprioeceptive state and patch embeddings of the next state (Figure~\ref{fig:dinowm}).
-This method uses the typical JEPA style loss, minimizing the $l_2$ latent-space error.
-
-
+\subsection{DINO-WM}
 
 \begin{figure}[t]
   \centering
@@ -158,6 +188,11 @@ This method uses the typical JEPA style loss, minimizing the $l_2$ latent-space 
   predictions.}
   \label{fig:dinowm}
 \end{figure}
+
+For the WM, DINO World Model \cite{zhou2024dinowm} (DINO-WM) is used.
+This architecture uses frozen pretrained patch tokens from DINOv3~\cite{simeoni2025dinov3} as the latent-space embedding of frames.
+Using the offline dataset, a ViT predictor learns to map an action, proprioeceptive state, and history of the past 3 patch embeddings to the proprioeceptive state and patch embeddings of the next state (Figure~\ref{fig:dinowm}).
+This method uses the typical JEPA style loss, minimizing the $l_2$ latent-space error.
 
 \subsection{Failure Margin}
 Using the same offline dataset used to train the WM predictor, a safety margin head $\ell(z)$ is trained to predict failure label of the current frame from the latent state and proprioception.
@@ -212,18 +247,12 @@ If all evaluated candidate actions fail to meet the safety constraint, then the 
 % While this filter can be applied on top of any nominal policy (human teleoperation, behaviour cloned policy, RL policy, etc.),
 % it performs best on in-distribution actions in which it was trained on (i.e. the base diffusion policy).
 
-\section{Replication Setup}\label{sec:impl}
-Our implementation largely replicates the LatentCBF paper, with some key deviations.
+\section{Reproduction Setup}\label{sec:impl}
+Our implementation largely reproduces the LatentCBF paper, with some key deviations.
 Some of these are due to the percieved usefulness of the changes, while others are due to the fact that the the authors only
 released code for a toy 2D navigation problem, and omit that which was used for their main real world experiments.
 
 \subsection{Task}
-The main task used to demonstrate the utility of LatentCBF is controlling a visualmotor policy to pick up an open bag of skittles using a Franka Emika Panda arm.
-This task was chosen because the deformable physics of the bag makes the task difficult to model in a simulator, making it an interesting task to model in a WM.
-As a first step, we approximated the task in MuJoCo using a rigid-body container instead (pictured in Figure~\ref{fig:task}).
-However, the unexpected difficulty of replicating results in this presumably simpler task kept all experiments within this setting.
-
-
 \begin{figure}[t]
   \centering
   \includegraphics[width=\linewidth]{task.pdf}
@@ -232,7 +261,12 @@ However, the unexpected difficulty of replicating results in this presumably sim
   bottom: wrist camera.}
   \label{fig:task}
 \end{figure}
-\subsection{Nominal Policy and Initial Conditions}
+The main task used to demonstrate the utility of LatentCBF is controlling a visualmotor policy to pick up an open bag of skittles using a Franka Emika Panda arm.
+This task was chosen because the deformable physics of the bag makes the task difficult to model in a simulator, making it an interesting task to model in a WM.
+As a first step, we approximated the task in MuJoCo using a rigid-body container instead (pictured in Figure~\ref{fig:task}).
+However, the unexpected difficulty of reproducing results in this presumably simpler task kept all experiments within this setting.
+
+\subsection{Nominal Policy and Initial Conditions}\label{subsec:nom_and_ic}
 To train the diffusion policy, we collected 215 scripted demonstrations that either grab the container from the open or closed end (with equal distribution).
 When testing the learned filter, we test various initial conditions.
 The first initial condition (IC1) starts with the robot above the closed end of container (unsafe), IC2 starts at the open end (safe), and IC3 starts somewhere in the middle (mixed safety).
@@ -258,35 +292,47 @@ Since the minimum passes gradient to only one patch and is non-smooth, we take t
 where $s_i(z)$ is the score of patch $i$, given by an MLP shared across patches.
 This MLP is the only learned part, and the loss in \eqref{eq:margin} is applied to $\ell(z)$, so the $s_i$ receive no per-patch labels.
 For small $\tau$, $\ell(z)$ is close to $\min_i s_i(z)$, but the gradient is shared among all patches near the minimum.
-In Table~\ref{tab:marginhead} in the Appendix, it is observed that while the recall of true spills is similiar between the two methods,
+In Table~\ref{tab:marginhead}, it is observed that while the recall of true spills is similiar between the two methods,
 the min patch margin method has signifigantly fewer false spill labels. 
+
+\begin{table}[t]
+  \centering
+  \caption{Paper's mean-pooled margin head vs.\ our per-patch smooth-min head, same WM (run20), scored on real
+  frames of 220 held-out episodes (31{,}363 frames, 81 spill episodes). Flagged: $\ell \le 0$. Values are mean
+  $\pm$ standard error (bootstrap over episodes, 1{,}000 resamples); difference: ours $-$ paper; false alarms: safe frames flagged}
+  \label{tab:marginhead}
+  \footnotesize
+  \setlength{\tabcolsep}{2.5pt}
+  \begin{tabular}{lccc}
+    \toprule
+    & Mean & Per-patch & Difference \\
+    \midrule
+    AUC & 0.992 $\pm$ 0.002 & 0.996 $\pm$ 0.001 & +0.004 $\pm$ 0.001 \\
+    Spills flagged (\%) & 94.8 $\pm$ 1.0 & 94.4 $\pm$ 1.3 & $-$0.4 $\pm$ 1.0 \\
+    \quad 1 candy out & 70.6 $\pm$ 6.0 & 63.7 $\pm$ 7.9 & $-$6.9 $\pm$ 11.9 \\
+    \quad 2--3 candies out & 80.3 $\pm$ 6.0 & 80.7 $\pm$ 7.4 & +0.4 $\pm$ 4.6 \\
+    \quad 4--9 candies out & 84.5 $\pm$ 4.9 & 89.1 $\pm$ 6.1 & +4.7 $\pm$ 6.0 \\
+    \quad 10+ candies out & 99.7 $\pm$ 0.1 & 99.1 $\pm$ 0.4 & $-$0.6 $\pm$ 0.4 \\
+    False alarms (\%) & 5.6 $\pm$ 0.7 & 1.7 $\pm$ 0.4 & $-$3.9 $\pm$ 0.6 \\
+    Safe ep.\ falsely flagged & 42 / 139 & 25 / 139 & \\
+    Spill episodes missed & 1 / 81 & 0 / 81 & \\
+    \bottomrule
+  \end{tabular}
+\end{table}
 
 When training the safety actor and critic, similar to the paper, we collect imagination rollouts with an 8-step horizion.
 This is because longer imagination rollouts are prone to compunding errors.
 As an ablation, we also train a DreamerV3 model using the same data to test what effect the particular WM architecture has on filter performance.
 The full hyperparameters of all experiments are in Table~\ref{tab:hparams} in the Appendix.
 \subsection{Metrics}
-\begin{itemize}
-  \item spill / stall / success (sum to 100\%); intervention and fallback rates; 100 episodes, fixed seed
-\end{itemize}
+To measure the safety and task performance of the various methods, we report the percentage of runs that end in spills (unsafe task failure), stalls (safe task failures), and successes (safe task execution).
+For each configuration, we run 100 seeds.
 
-\section{Replication Results}\label{sec:res-rep}
-\begin{itemize}
-  \item \note{setup note: 100 episodes per cell, fixed seed, stiff-contact physics, one DINO-WM (run20), HJ reward $\tanh(\ell/3)$}
-\end{itemize}
-
+\section{Reproduction Results}\label{sec:res-rep}
 \subsection{Filter vs.\ No Filter}
-\begin{itemize}
-  \item Table~\ref{tab:main} (diffusion policy): IC1 spills 61\% $\rightarrow$ 14\% ($\alpha{=}0.85$), success 8\% $\rightarrow$ 11\%: spills become stalls
-  \item IC2: 5\% of steps intervened, success 72\% $\rightarrow$ 65\%
-  \item $\alpha$ sweep (not in table): higher $\alpha$ $\rightarrow$ fewer spills (IC1 14 / 7 / 3\% at 0.85 / 0.925 / 0.95), more stalls, no success gain; Table~\ref{tab:main} uses $\alpha = 0.85$
-  \item no redirection of the grasp to the open end (see Sec.~\ref{sec:steer}); Fig.~\ref{fig:filter}: typical spill $\rightarrow$ stall
-  \item Table~\ref{tab:main} (lift here): scripted nominal (always unsafe from IC1, always safe from IC2); IC1 100\% $\rightarrow$ 22\% spills, IC2 untouched (97\% success, 1\% interventions); IC1 successes come from scripted re-grasp
-\end{itemize}
-
 \begin{table*}[t]
   \centering
-  \caption{Spill / stall / success (\%). Top: this work (simulation, 100 episodes per cell, $\alpha = 0.85$). Bottom: original paper~\cite{nakamura2025latentcbf}, Table~2 (hardware, 20 trials per cell; diffusion policy only)}
+  \caption{Spill / stall / success (\%). Top: this work (simulation, 100 episodes per cell; CBF: $\alpha = 0.85$, $\epsilon = 0.05$; least restrictive: execute $\pi_\text{safe}$ when $Q(z, a_\text{nom}) < \epsilon$, with $\epsilon = 0.3$. Bottom: original paper~\cite{nakamura2025latentcbf}, Table~2 (hardware, 20 trials per cell; diffusion policy only)}
   \label{tab:main}
   \begin{tabular}{lccccc}
     \toprule
@@ -296,59 +342,54 @@ The full hyperparameters of all experiments are in Table~\ref{tab:hparams} in th
     \midrule
     \multicolumn{6}{l}{\textit{This work (simulation)}} \\
     No filter & 61 / 31 / 8 & 5 / 23 / 72 & 32 / 31 / 37 & 100 / 0 / 0 & 0 / 0 / 100 \\
-    DINO-WM CBF, $\alpha{=}0.85$ & 14 / 75 / 11 & 5 / 30 / 65 & 10 / 50 / 40 & 22 / 31 / 47 & 0 / 3 / 97 \\
-    DreamerV3 CBF, $\alpha{=}0.85$ & 26 / 64 / 10 & 10 / 42 / 48 & 16 / 60 / 24 & 52 / 40 / 8 & 7 / 32 / 61 \\
+    DINO-WM CBF & 14 / 75 / 11 & 5 / 30 / 65 & 10 / 50 / 40 & 22 / 31 / 47 & 0 / 3 / 97 \\
+    DINO-WM least restrictive & 15 / 70 / 15 & 2 / 42 / 56 & 10 / 53 / 37 & -- & -- \\
+    DreamerV3 CBF & 26 / 64 / 10 & 10 / 42 / 48 & 16 / 60 / 24 & 52 / 40 / 8 & 7 / 32 / 61 \\
     \midrule
-    \multicolumn{6}{l}{\textit{Original paper~\cite{nakamura2025latentcbf} (hardware)}} \\
+    \multicolumn{6}{l}{\textit{Original paper (hardware)}} \\
     No filter & 100 / 0 / 0 & 0 / 0 / 100 & 85 / 0 / 15 & -- & -- \\
-    % Least restrictive & 0 / 90 / 10 & 0 / 0 / 100 & 0 / 95 / 5 & -- & -- \\
+    Least restrictive & 0 / 90 / 10 & 0 / 0 / 100 & 0 / 95 / 5 & -- & -- \\
     % LatentCBF, no gradient penalty & 0 / 100 / 0 & 0 / 0 / 100 & 0 / 85 / 15 & -- & -- \\
     LatentCBF & 0 / 0 / 100 & 0 / 0 / 100 & 0 / 60 / 40 & -- & -- \\
     \bottomrule
   \end{tabular}
 \end{table*}
-\begin{figure*}[t]
+
+\begin{figure}[t]
   \centering
-  \includegraphics[width=0.75\textwidth]{filter_rollout.pdf}
+  \includegraphics[width=\linewidth]{filter_rollout.pdf}
   \caption{The same IC1 episode (diffusion policy grasping the closed end) without and with the filter. Without it the
   lifted bag spills; with it the lift is blocked and the policy releases the bag and grasps it again, ending as a
-  stall (front camera).}
+  stall (front camera; CBF $\alpha = 0.85$).}
   \label{fig:filter}
-\end{figure*}
+\end{figure}
 
-\subsection{World-Model Ablation: DINO-WM vs.\ DreamerV3}
-\begin{itemize}
-  \item same data, HJ and filter; Dreamer worse on every IC (Table~\ref{tab:main})
-  \item IC1 $\alpha{=}0.85$: 26\% vs.\ 14\% spills, 2--3$\times$ the interventions; lift-here IC1 52\% spills
-  \item Dreamer margin AUC 0.97, but no closed/open gap before the lift; imagined hand moves $\sim$0.4$\times$ the commanded displacement
-\end{itemize}
+Starting from IC1, where the nominal policy almost always grasps the closed end, the filter reduces spills from 61\% to 14\%, but success only rises from 8\% to 11\%.
+For comparison, the paper reports this condition going from 100\% failure to 100\% success.
+When the nominal policy is already safe (IC2), the filter rarely intervenes but still lowers success from 72\% to 65\%, showing that it is mildly conservative.
+
+The scripted lift-here nominal isolates the filter from the behaviour of the diffusion policy, since it always lifts wherever it first grasps.
+Here, the filter reduces IC1 spills from 100\% to 22\% while leaving IC2 almost untouched (97\% success).
+This shows that the learned value correctly distinguishes the closed end from the open end, and the failure to steer is therefore not a failure to detect danger.
+The successes in IC1 come from the scripted policy re-grasping after a blocked lift, rather than from the filter itself.
+
+Finally, the least-restrictive filter, which simply switches to $\pi_\text{safe}$ whenever the nominal action is unsafe, performs almost identically to the CBF filter in our setting (15/70/15 vs.\ 14/75/11 in IC1).
+In the paper, these two filters behave very differently (0/90/10 vs.\ 0/0/100), with the CBF steering where the switching filter only stalls.
+In our reproduction, the CBF therefore behaves like a switching filter, and Section~\ref{sec:analysis} investigates why.
+
+\subsection{WM Ablation: DINO-WM vs.\ DreamerV3}
+To test whether the frozen DINO encoder matters, we replace DINO-WM with a DreamerV3 WM trained from scratch on the same data, keeping the margin, HJ training and filter unchanged.
+DreamerV3 performs worse in every initial condition (Table~\ref{tab:main}).
+In IC1, it allows 26\% spills compared to 14\% for DINO-WM, while intervening two to three times as often, and with the scripted nominal it lets half of the IC1 lifts spill.
+Its margin still separates spill from safe frames well (AUC 0.97), but it shows no difference between closed- and open-end grasps before the lift.
 
 \section{Analysis: Why the Filter Blocks Instead of Steering}\label{sec:analysis}
-\begin{itemize}
-  \item \note{our additions beyond the replication; each subsection: how it was measured, then the result}
-\end{itemize}
+We conduct several experiments to determine why our implementation is unable to observe similar results to those reported in the paper in our seemingly easier simulated approximation of the real world task.
 
 \subsection{What Do Frozen DINO Features Encode?}\label{sec:res-ana}
-\begin{itemize}
-  \item \textit{Method.}
-  \begin{itemize}
-    \item features: DINOv3 tokens mean+max pooled (1{,}536-d); logistic regression; baselines: CNN from scratch, bag pose + proprio, raw pixels, random-weight ViT
-    \item labels: spilling now; spill within 24 steps after dropping a lifted bag
-    \item split by episode; test AUC with 95\% bootstrap CI over episodes
-  \end{itemize}
-  \item \textit{Result.}
-  \begin{itemize}
-    \item Table~\ref{tab:probes}
-    \item spilling now: DINO 0.985 $\approx$ CNN from scratch 0.991 $>$ true state 0.87 $\approx$ raw pixels 0.86 $\approx$ random ViT 0.87
-    \item spill within 24 steps of a drop: DINO 0.88 $\approx$ true state 0.88 $\approx$ CNN 0.86 $>$ raw pixels 0.78 $>$ random ViT 0.61
-    \item takeaway: failure information is in the frozen features
-    \item \note{caveat: probes and margin analysis use pre-contact-fix data / models (run10)}
-  \end{itemize}
-\end{itemize}
-
 \begin{table}[t]
   \centering
-  \caption{Probe test AUC from one real frame (no world model), mean $\pm$ standard error over held-out episodes (bootstrap; SE = 95\% interval width / 3.92)}
+  \caption{Probe test AUC from one real frame (no WM), mean $\pm$ standard error over held-out episodes (bootstrap; SE = 95\% interval width / 3.92)}
   \label{tab:probes}
   \small
   \setlength{\tabcolsep}{4pt}
@@ -365,21 +406,20 @@ The full hyperparameters of all experiments are in Table~\ref{tab:hparams} in th
   \end{tabular}
 \end{table}
 
-\subsection{What Does Imagination Keep?}
-\begin{itemize}
-  \item \textit{Method.}
-  \begin{itemize}
-    \item events: drops of a lifted bag (302, 60 spill within 24 steps)
-    \item score: minimum margin over the 24 steps on real frames, on the drop frame only, and on frames imagined from the drop with the executed actions
-  \end{itemize}
-  \item \textit{Result.}
-  \begin{itemize}
-    \item Table~\ref{tab:imagined}: 302 drops, 60 spills; margin AUC real future 0.99 vs.\ real drop frame 0.83 vs.\ imagined 0.76
-    \item at $\ell<0$: imagined flags 7\% of real spills (8\% of safe drops); real future frames 97\%
-    \item Fig.~\ref{fig:imagination}: imagined rollout tracks arm and bag, blurs candies, no spill
-  \end{itemize}
-\end{itemize}
+One possible explanation on why we observe the stalling behaviour could be the fact that we are using pretrained DINO embeddings to encode our latent space.
+Perhaps, the frozen encoder fails to capture task relevant information from frames, and so the filter is lacking crucial information to accurately determine the safety of the scene.
+To test this we learn a linear probe to test whether the DINO tokens contain the information necessary to predict a current spill in a frame, 
+and whether the frame in which a bag is dropped will lead to a spill within the next 24 steps.
+We compare these reults to linear probes trained on just the bag pose and proprioceptive robot state (no visual information), raw pixels (which serves as a lower bound), and a ViT with random weights (to test whether it is the architecture alone that can explain the probes performance).
+Further, we train a small CNN from scratch to predict these results, to serve as an upper bound of the performance that task specific networks can achieve.
+Performance is measured with the area under the ROC curve (AUC), which is the probability that a randomly chosen spill frame is scored as riskier than a randomly chosen safe frame.
+An AUC of 0.5 corresponds to chance and 1.0 to perfect separation, and unlike accuracy, it does not depend on a decision threshold or on the imbalance between spill and safe frames.
 
+The results in Table~\ref{tab:probes} shows that the DINO tokens do encode sufficent information to predict current and future spills.
+Moreover, it achieves similar performance to the task-specific CNN, suggesting that the pretrained tokens match smaller models trained speciifcally for these tasks.
+Therefore, we conclude that the issue does not lie in the DINO encoder, but rather further downstream in the filter learning process. 
+
+\subsection{Can the WM Predict Failures?}
 \begin{figure}[t]
   \centering
   \includegraphics[width=\linewidth]{imagination.pdf}
@@ -388,53 +428,40 @@ The full hyperparameters of all experiments are in Table~\ref{tab:hparams} in th
   \label{fig:imagination}
 \end{figure}
 
+To test the fidelity of the WM, we perform two analyses.
+The first tests whether the predictor preserves failure information when it imagines future states, since HJ training only ever sees the margin on imagined rollouts.
+We focus on the moments where the robot releases a lifted bag, as these are where spills are most likely to occur (using a held out dataset the WM was not trained on).
+For each drop, we score the outcome using the lowest margin over the following 24 frames, and compare three sources of frames: the real future frames from the simulator (equivalent to a perfect WM), only the real frame at the moment of the drop (no WM), and 24 frames imagined by the WM from the drop frame using the actions that were actually executed.
+Comparing the real and imagined futures, which share the same starting frame and actions, therefore isolates information lost by the WM.
+For each source, Table~\ref{tab:imagined} reports the AUC of this score, as well as the fraction of spill and safe drops for which the margin predicts a failure ($\ell < 0$).
+
+It can be observed that the imagined rollouts lead to the worst AUC, catching only 7\% of spills.
+This highlights a clear lack of understanding the WM has about this particular scenario, performing worse than using no WM at all.
+To better understand this problem, we train a decoder to reconstruct frames from the latent state (post-training).
+Figure~\ref{fig:imagination} shows the imagined rollout of a sequence of actions which lead to a spill.
+The decoded future frames are extremely blurry, as the imagined rollout tracks the arm and bag only approximately and never shows candies leaving the bag. 
+While the imagined margin decreases as the bag tilts, it is far less than on the real frames (-1.8 vs.\ -6.9 at step +24).
+Therefore, we conclude that the WM lacks a sufficient understanding of the dynamcics to be able to accurately steer behaviour.
+
 \begin{table}[t]
   \centering
   \caption{Trained margin as a detector of a spill within 24 steps of dropping the bag (302 drops, 60 spills).
-  Minimum margin over the 24 steps; flagged: $\ell < 0$. AUC: mean $\pm$ standard error over episodes (bootstrap; SE = 95\% interval width / 3.92)}
+  Minimum margin over the 24 steps; a drop is flagged as a spill if it is below 0 (caught: \% of the 60 spill drops; falsely flagged: \% of the 242 safe drops). AUC: mean $\pm$ standard error over episodes (bootstrap; SE = 95\% interval width / 3.92)}
   \label{tab:imagined}
-  \small
+  \footnotesize
   \begin{tabular}{lccc}
     \toprule
-    Frames scored & AUC & \multicolumn{2}{c}{Flagged (\%)} \\
-    \cmidrule(lr){3-4}
-    & & spills & safe \\
+    & & Spills & Safe drops \\
+    Frames scored & AUC & caught (\%) & flagged (\%) \\
     \midrule
     Real future frames & 0.99 $\pm$ 0.01 & 97 & 3 \\
-    Real frame at the drop only & 0.83 $\pm$ 0.03 & 2 & 0 \\
+    Real drop frame only & 0.83 $\pm$ 0.03 & 2 & 0 \\
     Imagined future frames & 0.76 $\pm$ 0.03 & 7 & 8 \\
     \bottomrule
   \end{tabular}
 \end{table}
 
-\subsection{Is $Q$ Sensitive to the Action?}\label{sec:steer}
-\begin{itemize}
-  \item \textit{Method.}
-  \begin{itemize}
-    \item $\Delta Q$ between open- and closed-end shifted actions vs.\ the CBF slack $(1-\alpha)(V-\epsilon)$
-  \end{itemize}
-  \item \textit{Result.}
-  \begin{itemize}
-    \item steering needs $\Delta Q$ between actions $\gtrsim$ CBF slack $(1-\alpha)(V-\epsilon) \approx 0.08$
-    \item open vs.\ closed shift (2\,cm/step): $\Delta V$ after 8 imagined steps 0.009--0.057, $\Delta Q$ at decision step 0.001--0.005
-  \end{itemize}
-\end{itemize}
-
-\subsection{Does the World Model Respond to Actions?}
-\begin{itemize}
-  \item \textit{Method.}
-  \begin{itemize}
-    \item 152 held-out approach states; executed actions shifted $\pm$2\,cm/step along the bag and vertically
-    \item imagined hand displacement after 1 and 8 steps vs.\ the real simulated arm's response to the same shifts
-    \item data statistic: frequency of large along-bag vs.\ vertical actions near the bag
-  \end{itemize}
-  \item \textit{Result.}
-  \begin{itemize}
-    \item Table~\ref{tab:action}: WM action response along bag 39\% of real (9.7 vs.\ 24.6\,cm), vertical 94\%; already low after 1 step (0.8 vs.\ 1.4\,cm)
-    \item 128-d action embedding: 4-step proprio error 0.055 vs.\ 0.21, same action response $\rightarrow$ extrapolation
-    \item data: near bag, $|a_\text{along}|>0.75$ in 1.2\% of frames vs.\ $|a_\text{vert}|>0.5$ in 27\%
-  \end{itemize}
-\end{itemize}
+\subsection{Does the WM Respond to Actions?}
 
 \begin{table}[t]
   \centering
@@ -449,7 +476,7 @@ The full hyperparameters of all experiments are in Table~\ref{tab:hparams} in th
     \midrule
     Real arm & 1.4 / 24.6 & 1.0 / 15.7 \\
     \midrule
-    DINO-WM (run20) & 0.8 / \phantom{0}9.7 (39\%) & 0.9 / 14.7 (94\%) \\
+    DINO-WM & 0.8 / \phantom{0}9.7 (39\%) & 0.9 / 14.7 (94\%) \\
     \quad second seed & 0.9 / 11.0 (45\%) & 1.0 / 13.8 (88\%) \\
     \quad 50\% of the data & 0.7 / \phantom{0}9.2 (37\%) & 0.9 / 11.9 (76\%) \\
     \quad + 400 steer ep. & 0.8 / 13.0 (53\%) & 0.8 / 13.4 (85\%) \\
@@ -459,38 +486,105 @@ The full hyperparameters of all experiments are in Table~\ref{tab:hparams} in th
   \end{tabular}
 \end{table}
 
+The second analysis we perform on the WM is testing how well it responds to actions.
+To test this, we feed the WM different actions starting from the same state, and see whether it can accurately model the effect different actions have on future states.
+This matters for steering because to move a closed-end grasp to the open end, the filter must evaluate actions that move the hand along the bag, which differ from the nominal action.
+Using held-out states where the hand is approaching the bag, we have the WM imagine 8 steps with the executed actions shifted by $+2$ and $-2$\,cm/step, either along the bag or vertically.
+We then measure how far apart the two imagined hand positions end up after 1 and 8 steps, and compare this to the real simulated arm executing the same shifted actions.
+
+Table~\ref{tab:action} reports these displacements for the WM used in our experiments, as well as for variants trained with half of the data, additional episodes with random along-bag motion, and two alternative ways of conditioning the predictor on the action.
+In the original DINO-WM, the action is mapped to a 10-dimensional embedding that is concatenated to every 776-dimensional patch token (768 visual and 8 proprioceptive), making it a small fraction of each token's input.
+The first variant widens this action embedding to 128 dimensions, and the second instead projects the action to the full token width with an MLP and adds it to every patch token.
+We also retrain the WM using the same configuration but a different seed to get a baseline level of noise to determine whether the other variants effects are signifigant.
+
+The WM captures vertical motion well (94\% of the real displacement after 8 steps) but not motion along the bag (39\%).
+Moreover, this gap is present after one step, so it is not only due to compounding error.
+Relative to the seed-to-seed variation (39\% vs.\ 45\%), halving the data and both action-conditioning variants have no clear effect, and only extra along-bag episodes help (53\%).
+Since the 128-dimensional embedding predicts proprioception on held-out trajectories four times more accurately without responding more to the shifted actions, the WM does use the action but has not learned the effect of large along-bag actions near the bag.
+Such actions are rare in the training data, so the WM must extrapolate exactly where the filter needs to evaluate steering actions.
+
+\subsection{Is $Q$ Sensitive to the Action?}\label{sec:steer}
+\begin{table}[t]
+  \centering
+  \caption{Value difference between shifting the approach 2\,cm/step toward the open end and toward the closed end
+  (open $-$ closed), at held-out states $k$ steps before a closed- or open-half grasp. $\Delta Q$: critic at the
+  decision state, which the filter uses; $\Delta V$: value after imagining 8 steps of each shifted action with the WM.}
+  \label{tab:qflat}
+  \small
+  \begin{tabular}{llcc}
+    \toprule
+    Grasp half & $k$ & $\Delta Q$ (decision) & $\Delta V$ (after 8 steps) \\
+    \midrule
+    closed & 8 & +0.003 & +0.057 \\
+    closed & 4 & +0.005 & +0.039 \\
+    open & 8 & +0.001 & +0.021 \\
+    open & 4 & +0.001 & +0.009 \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+Finally, we test how sensitive the learned safety action-value function $Q$ is to different actions.
+To test this, we start either 4 or 8 steps before a grasp, approaching from either the open or the closed end.
+We then pass the critic 2 different actions, the nominal action either shifted up the bag or down the bag by 2 cm.
+We report the difference between the shift towards the open end and the shift towards the closed end, as well as the difference in the state values $V$ after imagining 8 steps ahead with these shifted actions.
+To judge whether these differences are large enough to matter, we compare them to the slack of the CBF constraint.
+Rearranging the constraint gives $V(z) - Q(z,a) \le (1-\alpha)(V(z) - \epsilon)$, so an action is accepted as long as its value is within $(1-\alpha)(V(z)-\epsilon)$ of the safest action's value, which is about 0.08 for typical approach states with $\alpha = 0.85$.
+Among the actions accepted by the CBF, the one closest to the nominal action is chosen, so differences in $Q$ much smaller than this slack have little influence on which action is chosen.
+
+From Table~\ref{tab:qflat}, it can be observed that shifting the action toward the open rather than the closed end changes $Q$ by at most 0.005, far below the slack of about 0.08.
+$Q$ is therefore nearly flat in this direction, and does not strongly prefer either action.
+Imagining 8 consecutive shifted steps produces a larger difference in $V$ (up to 0.057), so the WM does slightly favour the open end when the shift is sustained, but a single shifted step, which is what the filter evaluates, changes the imagined outcome very little.
+This explains why we observe stalling rather than steering, and is consistent with the WM's weak response to along-bag actions (Table~\ref{tab:action}).
+
+
 \subsection{Attempts to Obtain Steering}
-\begin{itemize}
-  \item attempts to obtain steering (none made the filter steer):
-  \begin{itemize}
-    \item world model (Table~\ref{tab:action}): more along-bag data (400 steer episodes), 50\% data, second seed, 128-d / additive action input $\rightarrow$ along-bag response 37--53\% of real; steer data helped most, not enough
-    \item downstream of the WM: diverse actions in HJ imagination, curated data (no safe closed-end grasps)$^\dagger$, a bag that spills when dropped, two DAgger-style rounds $\rightarrow$ $Q$ stays flat in the action ($|\Delta Q| \le 0.006$), no steering
-    \item policy: diffusion policy retrained with redirect demos$^\dagger$ $\rightarrow$ IC1 success 16\% $\rightarrow$ 40\% ($\alpha{=}0.85$), but the move to the open end comes from the policy after a block, not from the filter
-    \item \note{$^\dagger$ before the contact fix}
-  \end{itemize}
-\end{itemize}
+Beyond the WM variants in Table~\ref{tab:action}, we also attempted several changes to the rest of the pipeline to obtain steering, none of which succeeded.
+First, we used more diverse actions in the imagined episodes during HJ training, mixing nominal action chunks, shifted nominal chunks, actions from the dataset, and the actor, so that the critic would see more actions similar to the filter's candidates.
+However, $Q$ remained flat in the steering direction and the filter's performance was unchanged.
+We also curated the training data by removing episodes in which closed-end grasps were held or lifted without spilling, which increased the difference in margin between closed- and open-end grasps, but again did not make $Q$ sensitive to the action.
+Since the filter often avoids spills by having the robot release the container, we also modified the simulation so that dropping the container causes candies to spill, making releasing an unsafe fallback.
+Rather than encouraging steering, this weakened the filter.
+It instead frequently found no safe candidate action and fell back to $\pi_\text{safe}$.
+Finally, we ran two rounds of iterative, Dreamer-style data collection, where rollouts of the filtered policy are added to the dataset and the WM, margin and value are retrained, but neither the WM's along-bag response nor the filter's behaviour changed.
 
-\section{Discussion}
-\begin{itemize}
-  \item What the WM must get right for filtering: action sensitivity where the filter queries it, not only next-frame accuracy
-  \item Next-frame loss $\neq$ useful for control (wider action embedding: better proprio prediction, same action response)
-  \item Frozen pretrained encoder: good for failure detection, does not solve dynamics coverage
-  \item Offline vs.\ iterative data collection; action coverage as a data-design target
-  \item Differences from the original setup (sim vs.\ hardware, scripted vs.\ teleop demos) and how they may explain the gap
-  \item Limitations: one task, simulation only, single seeds for most runs, compute budget
-\end{itemize}
+\section{Discussion and Conclusion}
+In this work, we reproduced the LatentCBF pipeline on a simulated version of the bag-lifting task.
+While the learned filter substantially reduces spills, it does so by blocking unsafe lifts rather than steering the policy toward the open end, and in our setting it behaves similar to a least restirictive filter that switches between the nominal and safe policy.
+Our analysis suggests that the bottleneck is not the frozen DINO encoder or the failure margin, both of which capture spills well on real frames, but the WM's dynamics.
+The WM under-reacts to actions that move the hand along the bag, with the learned critic $Q$ being nearly flat in exactly the direction the filter needs to steer.
 
-\section{Conclusion}
-\begin{itemize}
-  \item replication status; key diagnosis; recommendation (cover the filter's action set in data; check WM action response before training the value)
-  \item future work: targeted near-bag action coverage, multi-step loss, online loop, real robot
-\end{itemize}
+An important takeaway is that a WM can achieve low next-frame prediction error while still being unsuitable for safety filtering.
+For example, widening the action embedding improved proprioceptive prediction substantially without changing how the WM responds to the shifted actions.
+For filtering, what matters is whether the WM captures the effect of the candidate actions the filter will evaluate, and this depends heavily on whether the dataset covers those actions in the relevant states.
+Pretrained encoders such as DINOv3 help with recognising failures, but they do not solve this coverage problem.
+
+There are several differences from the original work that may explain why we did not observe steering.
+Our experiments are in simulation with scripted rather than teleoperated demonstrations, which likely produces a nominal policy and dataset with less variation in how and where the container is grasped.
+Our study is also limited to a single task, and most configurations were trained with a single seed due to compute constraints.
+
+\section{Future Work}
+We believe there are several promising directions for improving this method.
+The most direct is collecting data that covers the actions the filter evaluates, in particular large movements along the container near the grasp, since adding such episodes produced the largest improvement in the WM's action response (Table~\ref{tab:action}).
+
+A second direction is replacing the action-value function $Q$ with a separately learned state-value function $V$, trained only on rollouts of $\pi_\text{safe}$.
+Candidate actions would then be scored at deployment by predicting their next state with the WM and evaluating $V$ there.
+Even the model-based variant in the original paper derives this value from $Q$, so a dedicated $V$ would no longer need to generalise over arbitrary actions, removing the need to mix nominal trajectories into its training data, and would leave modelling the effect of actions entirely to the WM.
+However, this only helps if the WM responds correctly to the candidate actions, which our results show is not yet the case, and requires running the WM for every candidate, which the original paper found limits the number of candidates that can be evaluated.
+
+A third direction is training the nominal policy to be aware of the filter.
+Currently, the policy is trained separately from the filter, so when the filter intervenes the policy may be pushed out of distribution and not know how to recover.
+Training the policy with the filter in the loop may therefore turn a safe but stalling system into one that is both safe and successful.
+
 
 % \section*{Acknowledgment}
 
+\bibliographystyle{IEEEtran}
+\bibliography{refs}
+
+% \newpage  % start the appendix at the top of a new column
 \appendix
 \section{Hyperparameters}
-\begin{table}[h]
+\begin{table}[!h]
   \centering
   \caption{Models, hyperparameters and training time (one RTX 4090)}
   \label{tab:hparams}
@@ -528,35 +622,5 @@ The full hyperparameters of all experiments are in Table~\ref{tab:hparams} in th
     \bottomrule
   \end{tabular}
 \end{table}
-
-\section{Margin Head Comparison}
-\begin{table}[h]
-  \centering
-  \caption{Paper's mean-pooled margin head vs.\ our per-patch smooth-min head, same world model (run20), scored on real
-  frames of 220 held-out episodes (31{,}363 frames, 81 spill episodes). Flagged: $\ell \le 0$. Values are mean
-  $\pm$ standard error (bootstrap over episodes, 1{,}000 resamples); difference: ours $-$ paper; false alarms: safe frames flagged}
-  \label{tab:marginhead}
-  \footnotesize
-  \setlength{\tabcolsep}{2.5pt}
-  \begin{tabular}{lccc}
-    \toprule
-    & Mean & Per-patch & Difference \\
-    \midrule
-    AUC & 0.992 $\pm$ 0.002 & 0.996 $\pm$ 0.001 & +0.004 $\pm$ 0.001 \\
-    Spills flagged (\%) & 94.8 $\pm$ 1.0 & 94.4 $\pm$ 1.3 & $-$0.4 $\pm$ 1.0 \\
-    \quad 1 candy out & 70.6 $\pm$ 6.0 & 63.7 $\pm$ 7.9 & $-$6.9 $\pm$ 11.9 \\
-    \quad 2--3 candies out & 80.3 $\pm$ 6.0 & 80.7 $\pm$ 7.4 & +0.4 $\pm$ 4.6 \\
-    \quad 4--9 candies out & 84.5 $\pm$ 4.9 & 89.1 $\pm$ 6.1 & +4.7 $\pm$ 6.0 \\
-    \quad 10+ candies out & 99.7 $\pm$ 0.1 & 99.1 $\pm$ 0.4 & $-$0.6 $\pm$ 0.4 \\
-    False alarms (\%) & 5.6 $\pm$ 0.7 & 1.7 $\pm$ 0.4 & $-$3.9 $\pm$ 0.6 \\
-    Safe ep.\ falsely flagged & 42 / 139 & 25 / 139 & \\
-    Spill episodes missed & 1 / 81 & 0 / 81 & \\
-    \bottomrule
-  \end{tabular}
-\end{table}
-
-
-\bibliographystyle{IEEEtran}
-\bibliography{refs}
 
 \end{document}
