@@ -7,7 +7,7 @@
 # RUNS_FILE: one run per line, '#' comments allowed:
 #   <map: orig|gapwide> <method: nominal|adv|sticky> <seed> <outdir> [extra flags for run_one.sh ...]
 # e.g.  orig adv 0 /scratch/me/dubins/greedy --greedy-safe 1 --greedy-adv 1 --adv-v-param margin
-# All lines start at once, so the file's length is the number of runs on the GPU. Every run gets --resume 1 and saves its
+# All lines start at once, so the file's length is the number of runs on the GPU (~12 per H100 with MPS, see below). Every run gets --resume 1 and saves its
 # full state after each iteration: resubmitting the same RUNS_FILE after a time limit continues every run where it stopped,
 # and runs that already finished (their log has the final "[bust]" line) are skipped.
 #
@@ -24,6 +24,14 @@ REPO=${SLURM_SUBMIT_DIR:?submit from the repository root}   # sbatch runs a spoo
 module load StdEnv/2023 python/3.10.13 2>/dev/null || true     # Alliance clusters; harmless elsewhere
 source "${VENV:-$REPO/.venv}/bin/activate"
 export WANDB_MODE=offline DUBINS_DEV=cuda OMP_NUM_THREADS=1
+# CUDA MPS (on by default; MPS=0 to disable): lets the runs' small GPU kernels execute concurrently instead of taking
+# turns. Benchmark 2026-12-22 on one H100: 6 runs without MPS 5.2 run-iterations/min (12 runs: no gain); 12 runs with MPS
+# 39 (7.6x); 18 runs with MPS 39 (saturated). So pack ~12 runs per GPU.
+if [ "${MPS:-1}" = 1 ] && command -v nvidia-cuda-mps-control >/dev/null; then
+  export CUDA_MPS_PIPE_DIRECTORY=${SLURM_TMPDIR:-/tmp}/mps_pipe_${SLURM_JOB_ID:-$$} CUDA_MPS_LOG_DIRECTORY=${SLURM_TMPDIR:-/tmp}/mps_log_${SLURM_JOB_ID:-$$}
+  mkdir -p "$CUDA_MPS_PIPE_DIRECTORY" "$CUDA_MPS_LOG_DIRECTORY"
+  nvidia-cuda-mps-control -d && echo "[$(date +%T)] CUDA MPS daemon started" && trap 'echo quit | nvidia-cuda-mps-control' EXIT
+fi
 NR=${NOMINALS_ROOT:-$REPO/data/dubins_pa_nominals}
 echo "[$(date +%T)] job $SLURM_JOB_ID on $(hostname), GPU: $(nvidia-smi --query-gpu=name --format=csv,noheader | head -1)"
 n=0
