@@ -12,7 +12,7 @@ proprio, actions and failure labels next to it.
   cd src/latent_cbf && ../../.venv/bin/python scripts/dino3_wm_train.py --out ../../data/dino_wm/run5 \
       --train-dirs ../../data/trajs/franka_paper/train --val-dirs ../../data/trajs/franka_paper/test
 """
-import argparse, hashlib, json, pathlib, sys, time
+import argparse, getpass, hashlib, json, os, pathlib, sys, time
 
 import h5py
 import numpy as np
@@ -25,11 +25,30 @@ from franka_skittles.dino_wm import Dino3Encoder, DinoWM3, margin_loss
 from franka_skittles.dreamer_data import ActionNormalizer, find_files, _traj_refs
 
 
+class Q8Rows:
+    """int8 token memmap with a per-token absmax scale; indexing returns float16 like the plain fp16 cache."""
+
+    def __init__(self, q, scale):
+        self.q, self.scale = q, scale
+        self.shape = q.shape; self.dtype = np.dtype(np.float16)
+
+    def __len__(self):
+        return self.shape[0]
+
+    def __getitem__(self, idx):
+        return (self.q[idx].astype(np.float32) * self.scale[idx].astype(np.float32)).astype(np.float16)  # fp32 math: 2.5x faster than numpy fp16
+
+
+CACHE_INT8 = False
+
+
 def encode_cached(dirs, enc, norm, cache_dir: pathlib.Path, chunk=256):
-    """Encode all trajectories under `dirs` into a memmap cache (reused if the file list matches)."""
+    """Encode all trajectories under `dirs` into a memmap cache (reused if the file list matches). With CACHE_INT8 the
+    tokens are stored as int8 with a per-token absmax scale (half the disk of fp16)."""
     refs = _traj_refs(find_files(dirs))
     fk, wk = enc.h5_keys
-    key = hashlib.md5(json.dumps([[str(p), k] for p, k in refs] + ([fk] if fk != "observations" else [])).encode()).hexdigest()[:12]
+    key = hashlib.md5(json.dumps([[str(p), k] for p, k in refs] + ([fk] if fk != "observations" else [])
+                                 + (["int8"] if CACHE_INT8 else [])).encode()).hexdigest()[:12]
     d = cache_dir / key
     if (d / "done").exists():
         print(f"token cache hit {d} ({len(refs)} trajectories)", flush=True)
@@ -40,7 +59,11 @@ def encode_cached(dirs, enc, norm, cache_dir: pathlib.Path, chunk=256):
             with h5py.File(p, "r") as f:
                 lens.append(f["trajectories"][k][fk].shape[0])
         n = int(sum(lens))
-        tok = np.lib.format.open_memmap(d / "tok.npy", "w+", np.float16, (n, *enc.tok_shape))
+        if CACHE_INT8:
+            tok = np.lib.format.open_memmap(d / "tok8.npy", "w+", np.int8, (n, *enc.tok_shape))
+            scl = np.lib.format.open_memmap(d / "scale.npy", "w+", np.float16, (n, enc.tok_shape[0], 1))
+        else:
+            tok = np.lib.format.open_memmap(d / "tok.npy", "w+", np.float16, (n, *enc.tok_shape))
         mean = np.zeros((n, enc.tok_shape[1]), np.float32)
         prop = np.zeros((n, 8), np.float32); act = np.zeros((n, 7), np.float32); fail = np.zeros(n, bool)
         eps, i = [], 0
@@ -53,15 +76,25 @@ def encode_cached(dirs, enc, norm, cache_dir: pathlib.Path, chunk=256):
                 fail[i + 1:i + L] = g["failures"][:] > 0.5          # failures[t] follows action t -> frame t+1
             for j in range(0, L, chunk):
                 t = enc(front[j:j + chunk], wrist[j:j + chunk])
-                tok[i + j:i + min(j + chunk, L)] = t.cpu().numpy()
+                if CACHE_INT8:
+                    tf = t.float()
+                    sc = tf.abs().amax(-1, keepdim=True).clamp_min(1e-6) / 127.0
+                    tok[i + j:i + min(j + chunk, L)] = torch.round(tf / sc).clamp(-127, 127).to(torch.int8).cpu().numpy()
+                    scl[i + j:i + min(j + chunk, L)] = sc.half().cpu().numpy()
+                else:
+                    tok[i + j:i + min(j + chunk, L)] = t.cpu().numpy()
                 mean[i + j:i + min(j + chunk, L)] = t.float().mean(1).cpu().numpy()
             eps.append((i, L)); i += L
         tok.flush(); del tok
+        if CACHE_INT8:
+            scl.flush(); del scl
         np.savez(d / "meta.npz", mean=mean, prop=prop, act=act, fail=fail, eps=np.array(eps))
         json.dump([[str(p), k] for p, k in refs], open(d / "refs.json", "w"))
         (d / "done").touch()
     m = np.load(d / "meta.npz")
-    return dict(tok=np.load(d / "tok.npy", mmap_mode="r"), mean=m["mean"], prop=m["prop"], act=m["act"],
+    tokm = (Q8Rows(np.load(d / "tok8.npy", mmap_mode="r"), np.load(d / "scale.npy", mmap_mode="r"))
+            if (d / "tok8.npy").exists() else np.load(d / "tok.npy", mmap_mode="r"))
+    return dict(tok=tokm, mean=m["mean"], prop=m["prop"], act=m["act"],
                 fail=m["fail"], eps=[tuple(e) for e in m["eps"]], refs=[p for p, _ in json.load(open(d / "refs.json"))],
                 keys=[k for _, k in json.load(open(d / "refs.json"))])
 
@@ -114,18 +147,27 @@ def keep_episodes(data, manifest):
     return dict(data, eps=eps, refs=refs, keys=keys, dropped=dropped)
 
 
+FRAMESKIP = 1  # set from --frameskip in main()
+
+
 class Windows(torch.utils.data.Dataset):
+    """W frames FRAMESKIP env steps apart; each frame's action = the FRAMESKIP env actions after it, concatenated."""
     def __init__(self, data, W):
-        self.d, self.W = data, W
-        self.starts = np.array([s + t for s, L in data["eps"] for t in range(L - W + 1)])
+        self.d, self.W, F = data, W, FRAMESKIP
+        self.starts = np.array([s + t for s, L in data["eps"] for t in range(L - W * F + 1 if F > 1 else L - W + 1)])
 
     def __len__(self):
         return len(self.starts)
 
     def __getitem__(self, i):
-        s = self.starts[i]; sl = slice(s, s + self.W)
-        return (torch.from_numpy(np.array(self.d["tok"][sl])), torch.from_numpy(self.d["prop"][sl]),
-                torch.from_numpy(self.d["act"][sl]))
+        s, F = self.starts[i], FRAMESKIP
+        if F == 1:
+            sl = slice(s, s + self.W)
+            return (torch.from_numpy(np.array(self.d["tok"][sl])), torch.from_numpy(self.d["prop"][sl]),
+                    torch.from_numpy(self.d["act"][sl]))
+        idx = s + F * np.arange(self.W)
+        act = np.stack([self.d["act"][t:t + F].reshape(-1) for t in idx])
+        return (torch.from_numpy(np.array(self.d["tok"][idx])), torch.from_numpy(self.d["prop"][idx]), torch.from_numpy(act))
 
 
 def loader(data, W, batch, workers, steps=None):
@@ -141,7 +183,9 @@ def main():
     ap.add_argument("--train-dirs", nargs="+", required=True)
     ap.add_argument("--val-dirs", nargs="+", required=True)
     ap.add_argument("--action-norm", default="../../data/dreamer/franka_v2/action_norm.json")
-    ap.add_argument("--cache-dir", type=pathlib.Path, default=pathlib.Path("/tmp/lwoudstr_dino3_cache"))
+    ap.add_argument("--cache-dir", type=pathlib.Path,  # node-local scratch: $SLURM_TMPDIR on Compute Canada, else /tmp/<user>
+                    default=pathlib.Path(os.environ["SLURM_TMPDIR"]) / "dino3_cache" if os.environ.get("SLURM_TMPDIR")
+                    else pathlib.Path(f"/tmp/{getpass.getuser()}_dino3_cache"))  # same path as before on the lab machines
     ap.add_argument("--steps", type=int, default=100000)
     ap.add_argument("--batch", type=int, default=16)
     ap.add_argument("--lr", type=float, default=5e-5, help="predictor lr (paper: 5e-5)")
@@ -175,10 +219,23 @@ def main():
                          "these episodes only (the token cache is still built over all of --train-dirs / --val-dirs)")
     ap.add_argument("--act-emb", type=int, default=10,
                     help="width of the action embedding concatenated to every patch (paper: 10; 0 = none)")
+    ap.add_argument("--cache-int8", action="store_true", help="store cached tokens as int8 + per-token scale (half the disk)")
+    ap.add_argument("--frameskip", type=int, default=1,
+                    help="2026-12-15: env steps per WM step (DINO-WM uses 5); the action input is the F env actions "
+                         "concatenated (7F); 1 = every 20 Hz step (run20)")
+    ap.add_argument("--rollout-k", type=int, default=0,
+                    help="2026-12-15: add an open-loop K-step rollout loss (model fed its own predictions, gradients "
+                         "through all steps); 0 = teacher-forced 1-step only (paper)")
+    ap.add_argument("--rollout-w", type=float, default=1.0, help="weight of the rollout loss")
+    ap.add_argument("--prop-res", action="store_true",
+                    help="2026-12-17: predict the proprio change + a linear action -> change path (not the paper)")
+    ap.add_argument("--prop-w", type=float, default=0.1, help="proprio loss weight (0.1 = previous fixed value)")
     ap.add_argument("--act-add", action="store_true",
                     help="also add an MLP projection of the action (to the full token width) to every patch token "
                          "(action-strength test, not the paper)")
     a = ap.parse_args()
+    global CACHE_INT8
+    CACHE_INT8 = a.cache_int8
     a.out.mkdir(parents=True, exist_ok=True)
     a.arch, a.margin_pool = "dino3", a.margin_head
     json.dump({k: str(v) for k, v in vars(a).items()}, open(a.out / "args.json", "w"), indent=1)
@@ -195,8 +252,12 @@ def main():
               f"val {len(va['eps'])} episodes", flush=True)
     print(f"train frames {len(tr['fail'])} ({tr['fail'].mean():.1%} failure), val frames {len(va['fail'])}", flush=True)
 
+    global FRAMESKIP
+    FRAMESKIP = a.frameskip
+    if a.margin_only:  # architecture flags come from the trained checkpoint
+        a.prop_res = bool(torch.load(a.out / "dino_wm.pt", map_location="cpu", weights_only=False)["args"].get("prop_res", False))
     wm = DinoWM3(depth=a.depth, margin_std=a.margin_std, margin_head=a.margin_head,
-                 act_emb=a.act_emb, act_add=a.act_add).to(dev)
+                 act_emb=a.act_emb, act_add=a.act_add, n_act=7 * a.frameskip, prop_res=a.prop_res).to(dev)
     ck_path = a.out / "dino_wm.pt"
     log = open(a.out / "log.jsonl", "a")
     save = lambda step: torch.save(dict(model=wm.state_dict(), args=vars(a), step=step), ck_path)
@@ -216,13 +277,14 @@ def main():
         else:
             kp = tr["prop"][~tr["dropped"]] if "dropped" in tr else tr["prop"]
             wm.prop_mean.copy_(torch.from_numpy(kp.mean(0))); wm.prop_std.copy_(torch.from_numpy(kp.std(0) + 1e-6))
-        act_params = [p for n, p in wm.named_parameters() if n.startswith(("act_enc.", "act_add."))]
-        dyn_params = [p for n, p in wm.named_parameters() if not n.startswith(("margin.", "act_enc.", "act_add."))]
+        act_params = [p for n, p in wm.named_parameters() if n.startswith(("act_enc.", "act_add.", "act_prop."))]
+        dyn_params = [p for n, p in wm.named_parameters() if not n.startswith(("margin.", "act_enc.", "act_add.", "act_prop."))]
         opt = torch.optim.AdamW([dict(params=dyn_params, lr=a.lr), dict(params=act_params, lr=a.act_lr)], weight_decay=0.01)
         warm = 1000
         sched = torch.optim.lr_scheduler.LambdaLR(opt, lambda s: min(1.0, (s + 1) / warm))
         print(f"predictor params {sum(p.numel() for p in dyn_params + act_params) / 1e6:.1f}M", flush=True)
-        dl = iter(loader(tr, H + 1, a.batch, a.workers, a.steps))
+        K = a.rollout_k
+        dl = iter(loader(tr, H + max(K, 1), a.batch, a.workers, a.steps))
         t0 = time.time()
         for step in range(1, a.steps + 1):
             wm.train()
@@ -230,12 +292,17 @@ def main():
             p = wm.norm_prop(prop)
             with torch.autocast("cuda", dtype=torch.bfloat16):
                 pt, pp = wm(tok[:, :H], p[:, :H], act[:, :H])  # teacher forced: frames 1..H
-                l_tok = F.mse_loss(pt.float(), tok[:, 1:].float()); l_prop = F.mse_loss(pp.float(), p[:, 1:])
-                loss = l_tok + 0.1 * l_prop
+                l_tok = F.mse_loss(pt.float(), tok[:, 1:H + 1].float()); l_prop = F.mse_loss(pp.float(), p[:, 1:H + 1])
+                loss = l_tok + a.prop_w * l_prop
+                if K > 1:  # open loop: frames H..H+K-1 from the model's own predictions
+                    rt, rp = wm.rollout(tok[:, :H], p[:, :H], act[:, :H], act[:, H:H + K - 1], grad=True)
+                    l_rt = F.mse_loss(rt.float(), tok[:, H:H + K].float()); l_rp = F.mse_loss(rp.float(), p[:, H:H + K])
+                    loss = loss + a.rollout_w * (l_rt + a.prop_w * l_rp)
             opt.zero_grad(set_to_none=True); loss.backward()
             torch.nn.utils.clip_grad_norm_(dyn_params + act_params, 1.0); opt.step(); sched.step()
             if step % 100 == 0:
                 rec = dict(step=step, tf_tok=l_tok.item(), tf_prop=l_prop.item(), sec=time.time() - t0)
+                if K > 1: rec.update(ol_tok=l_rt.item(), ol_prop=l_rp.item())
                 log.write(json.dumps(rec) + "\n"); log.flush()
                 if step % 1000 == 0:
                     print(" ".join(f"{k} {v:.4g}" if isinstance(v, float) else f"{k} {v}" for k, v in rec.items()), flush=True)

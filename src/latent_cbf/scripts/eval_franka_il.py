@@ -63,6 +63,8 @@ def parse_args():
                    help="run only these episode indices (same seeds as in a full run); with --gifs, record all of them")
     p.add_argument("--seed", type=int, default=1000, help="Episode i uses env seed seed*1_000_000 + i "
                    "(demos used seeds 1 and 2, so the default doesn't repeat training bag poses)")
+    p.add_argument("--recovery-check", action="store_true",
+                   help="after each stalled episode (no spill, no success), run a scripted release + open-end re-grasp")
     p.add_argument("--max-steps", type=int, default=150, help="Demos are ~100 steps")
     p.add_argument("--exec-horizon", type=int, default=8, help="Actions executed per policy query")
     p.add_argument("--diffusion-steps", type=int, default=None, help="Default: defaults.yaml eval_diffusion_steps")
@@ -82,7 +84,7 @@ def parse_args():
     p.add_argument("--episodes-per-file", type=int, default=50)
     p.add_argument("--device", default="cuda")
     f = p.add_argument_group("safety filter")
-    f.add_argument("--filter", choices=["off", "none", "lr", "cbf"], default="off",
+    f.add_argument("--filter", choices=["off", "none", "lr", "cbf", "seq"], default="off",
                    help="off: no world model at all. none: track the latent and log V, but don't filter")
     f.add_argument("--rssm-ckpt", type=pathlib.Path, default=DREAMER_DIR / "franka" / "rssm_ckpt_15999.pt")
     f.add_argument("--hj-policy", type=pathlib.Path, default=None, help="wm_ddpg.py policy.pth")
@@ -94,6 +96,28 @@ def parse_args():
     f.add_argument("--binarize-gripper", action="store_true",
                    help="Score a_nom, pi_safe and CBF candidates with the gripper rounded to +-1 (as executed)")
     f.add_argument("--tag", type=str, default=None, help="Suffix for the result json")
+    f.add_argument("--seq-k", type=int, default=24, help="seq filter: imagined steps per candidate sequence")
+    f.add_argument("--seq-replan", type=int, default=4, help="seq filter: env steps between decisions")
+    f.add_argument("--seq-value", type=pathlib.Path, default=None,
+                   help="seq filter: franka_v_train.py v_nets.pt for the value at the end of the rollout (default: margin)")
+    f.add_argument("--seq-cands", choices=["data", "xy"], default="data",
+                   help="seq filter candidates: data = along-bag steering before the grasp / hold / release after (as in "
+                        "the branch data); xy = constant world x / y offsets (first version)")
+    f.add_argument("--seq-oracle-v", type=pathlib.Path, default=None,
+                   help="simulator-oracle sequence filter: roll candidates out in MuJoCo, terminal = this privileged-state V")
+    f.add_argument("--seq-gamma", type=float, default=0.99, help="discount of the oracle filter's fold (match the V)")
+    f.add_argument("--seq-q", type=pathlib.Path, default=None,
+                   help="per-step filter with an offline IQL Q(o, a) (logs/img_iql.py): score = Q(o_now, a_0), no rollout")
+    f.add_argument("--seq-lower", action="store_true",
+                   help="after the grasp, add a lower-then-release candidate (needs the simulator's bag height)")
+    f.add_argument("--seq-cont", choices=["none", "backup"], default="none",
+                   help="backup: vary only the first --seq-replan steps, then max over backup continuations")
+    f.add_argument("--seq-backups", default="hold,release,pi,nominal", help="comma list for --seq-cont backup")
+    f.add_argument("--seq-mode", choices=["cbf", "lr"], default="cbf",
+                   help="seq filter condition: cbf = S - eps >= alpha (S* - eps); lr = intervene only if S_nominal < eps")
+    f.add_argument("--seq-no-release", action="store_true", help="seq filter: no release candidate after the grasp")
+    f.add_argument("--seq-fallback", choices=["sticky", "best"], default="sticky",
+                   help="seq filter, no candidate passes: keep the previous choice if near-best (sticky) or take the best")
     p.add_argument("--old-bag", action="store_true",
                    help="the 30-candy, no-bounce bag of the run20 models (env defaults are the 50-candy bag since 2026-12-02)")
     return p.parse_args()
@@ -136,6 +160,28 @@ class LiftHerePolicy:
             if tz - self.GRASP_Z > 0.05 and bag_z - self.table_bag_z < 0.01:  # hand went up without the bag
                 self.phase, self.count = "descend", 0; a[2] = 0.0; a[6] = -1.0
         return a
+
+
+def recovery_check(env, seed, bag_z_now, steps=200, lift=0.05):
+    """2026-12-15: from the CURRENT state (end of a stalled episode), can a scripted recovery still succeed?
+    If the bag is up: lower it to the table; open; back off 5 cm; then (re-planned on the bag's current pose) move
+    along the bag to the open end, grasp there and lift (ScriptedExpert redirect phase 2). Privileged sim state.
+    Returns dict(success, spilled, lifted)."""
+    table_z = float(env.data.xpos[env.bag_body][2]) - bag_z_now
+    ex = ScriptedExpert(env, mode="redirect", randomize=True, noise=0.0, rng=np.random.default_rng(seed + 17))
+    ex.reset()
+    tp = env.target_pos.copy(); plan = []
+    if bag_z_now > 0.01:
+        tp = tp - np.array([0, 0, bag_z_now]); plan.append((tp.copy(), True, 3, 0.5))
+    plan += [(tp.copy(), False, 8, 1.0), (tp + np.array([0, 0, 0.05]), False, 2, 1.0)]
+    ex.plan, ex.idx, ex.hold, ex._phase = plan, 0, 0, 1
+    ex.quat = env.target_quat.copy()
+    f0 = bool(env.failure); spilled, best = False, -1.0
+    for _ in range(steps):
+        _, _, _, _, info = env.step(ex.act())
+        spilled = spilled or (bool(info["failure"]) and not f0)
+        best = info["bag_pos"][2] - table_z
+    return dict(success=bool(best > lift and not spilled), spilled=bool(spilled), end_bag_z=float(best))
 
 
 def pregrasp(env, side, seed, max_steps=120, offset_open=0.0, centered=False):
@@ -243,7 +289,27 @@ def main():
                                                  exec_horizon=args.exec_horizon, eval_diffusion_steps=args.diffusion_steps)
     print(f"Initial condition: {args.init}")
     print(f"Policy: {policy.checkpoint} (chunk {policy.ac_chunk}, executing {policy.exec_horizon})")
-    if args.filter != "off":
+    if args.filter == "seq" and args.seq_oracle_v:
+        from franka_skittles.oracle_filter import OracleSequenceFilter
+        from franka_skittles.seq_filter import SeqFilteredPolicy
+        assert args.nominal == "dp", "--seq-oracle-v needs the diffusion policy"
+        sf = OracleSequenceFilter(None, args.seq_oracle_v, k=args.seq_k, replan=args.seq_replan, alpha=args.alpha,
+                                  eps=args.eps, gamma=args.seq_gamma, mode=args.seq_mode, lower=args.seq_lower,
+                                  release=not args.seq_no_release, device=args.device)
+        policy = SeqFilteredPolicy(policy, sf)
+        print(f"Oracle sequence filter (MuJoCo rollouts): k {args.seq_k}, alpha {args.alpha}, eps {args.eps}, V {args.seq_oracle_v}")
+    elif args.filter == "seq":
+        from franka_skittles.seq_filter import SequenceSafetyFilter, SeqFilteredPolicy
+        assert args.dino_wm is not None and args.nominal == "dp", "--filter seq needs --dino-wm and the diffusion policy"
+        sf = SequenceSafetyFilter(args.dino_wm, args.seq_value, k=args.seq_k, replan=args.seq_replan, alpha=args.alpha,
+                                  eps=args.eps, cands=args.seq_cands, fallback=args.seq_fallback,
+                                  mode=args.seq_mode, release=not args.seq_no_release,
+                                  lower=args.seq_lower, q_ckpt=args.seq_q, cont=args.seq_cont, backups=tuple(args.seq_backups.split(",")),
+                                  hj_policy=args.hj_policy, device=args.device)
+        policy = SeqFilteredPolicy(policy, sf)
+        print(f"Sequence filter: k {args.seq_k}, replan {args.seq_replan}, alpha {args.alpha}, eps {args.eps}, "
+              f"terminal {'V ' + str(args.seq_value) if args.seq_value else 'margin'}")
+    elif args.filter != "off":
         from franka_skittles.safety_filter import DinoSafetyFilter, FilteredPolicy, LatentSafetyFilter
         assert args.filter == "none" or args.hj_policy, "--hj-policy is required for lr / cbf"
         mode = args.filter if args.filter != "none" else ("log" if args.hj_policy else "none")
@@ -261,6 +327,8 @@ def main():
     bag = dict(n_candies=30, candy_fill_to=0.2, candy_damping=1.0) if args.old_bag else {}
     env = FrankaSkittlesEnv(image_size=args.image_size, max_episode_steps=args.max_steps, wm_image_size=wm_size, **bag)
     nominal.env = env
+    if args.filter == "seq" and args.seq_oracle_v:
+        sf.env = env
     if args.gifs:
         args.gif_dir.mkdir(parents=True, exist_ok=True)
 
@@ -273,6 +341,10 @@ def main():
         ep, frames, trace = run_episode(env, policy, seed, args, record_frames=(args.gifs > 0) if args.only else i < args.gifs)
         traces.append(trace)
         a = ep["attrs"]
+        if args.recovery_check and not a["collision"] and not a["success"]:
+            rc = recovery_check(env, seed, trace["bag_z"][-1])
+            a.update(recovery_success=rc["success"], recovery_spilled=rc["spilled"])
+            print(f"    stalled -> scripted recovery: success={rc['success']} spilled={rc['spilled']} bag z {rc['end_bag_z'] * 100:.1f} cm", flush=True)
         results.append(a)
         side = "-" if np.isnan(a["grasp_y"]) else ("open" if a["grasp_y"] < 0 else "closed")
         filt = (f" interv {a['intervention_rate']:.0%} override {a['mean_override']:.2f} minV {a['min_value']:+.2f}"
@@ -321,6 +393,11 @@ def main():
             # does the value function see the spills coming? (min V over the episode)
             summary["min_value_spilled"] = float(np.nanmean(mv[spill])) if spill.any() else None
             summary["min_value_safe"] = float(np.nanmean(mv[~spill])) if (~spill).any() else None
+        if args.filter == "seq":
+            summary.update(seq_k=args.seq_k, seq_replan=args.seq_replan, seq_value=str(args.seq_value),
+                           seq_cands=args.seq_cands, seq_fallback=args.seq_fallback, seq_mode=args.seq_mode,
+                           seq_release=not args.seq_no_release, seq_lower=args.seq_lower, seq_oracle_v=str(args.seq_oracle_v), seq_cont=args.seq_cont, seq_backups=args.seq_backups,
+                           decision_ms=1000 * sf.decision_time / max(sf.n_decisions, 1))
     print("\n" + json.dumps(summary, indent=1))
     tag = args.tag or ("" if args.filter == "off" else f"_{args.filter}" + ("" if args.filter in ("none", "lr")
                                                                          else f"_a{args.alpha}") + f"_e{args.eps}")

@@ -415,22 +415,25 @@ class DubinsEnv(gym.Env):
         # Draw obstacles
         for obs_x, obs_y, obs_radius in self.obstacles:
             center_px = world_to_pixel((obs_x, obs_y))
-            radius_px = obs_radius / (self.x_max - self.x_min) * h_size[0]
+            # per-axis radii (2026-12-17): identical for square world bounds, correct for non-square ones
+            rx = obs_radius / (self.x_max - self.x_min) * h_size[0]
+            ry = obs_radius / (self.y_max - self.y_min) * h_size[1]
             
             draw.ellipse(
-                [(center_px[0] - radius_px, center_px[1] - radius_px),
-                 (center_px[0] + radius_px, center_px[1] + radius_px)],
+                [(center_px[0] - rx, center_px[1] - ry),
+                 (center_px[0] + rx, center_px[1] + ry)],
                 fill=self.colors['obstacle'],
                 width=2 * scale
             )
         
         # Draw goal
         goal_px = world_to_pixel(self.goal_position)
-        goal_radius_px = self.goal_radius / (self.x_max - self.x_min) * h_size[0]
+        grx = self.goal_radius / (self.x_max - self.x_min) * h_size[0]
+        gry = self.goal_radius / (self.y_max - self.y_min) * h_size[1]
         
         draw.ellipse(
-            [(goal_px[0] - goal_radius_px, goal_px[1] - goal_radius_px),
-             (goal_px[0] + goal_radius_px, goal_px[1] + goal_radius_px)],
+            [(goal_px[0] - grx, goal_px[1] - gry),
+             (goal_px[0] + grx, goal_px[1] + gry)],
             fill=self.colors['goal'],
             width=2 * scale
         )

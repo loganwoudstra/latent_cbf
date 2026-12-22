@@ -20,6 +20,7 @@ latent_cbf/
   PytorchReachability/       # HJ reachability package (PyHJ fork)
   dreamerv3_torch/           # Dreamer V3 world model package (fork)
   data/                      # default artifact tree (change ``DATA_ROOT`` in configs/paths.py to relocate)
+  experiments/dubins_pa/     # policy-agnostic filter study (state-space Dubins): run scripts + SLURM template
 ```
 
 All three sibling packages are installed editable from the root `pyproject.toml` (via `uv sync`).
@@ -174,6 +175,13 @@ python scripts/eval_dreamer.py --filter_mode cbf
 ```
 
 Gifs and plots land in `src/latent_cbf/visualizations/`.
+
+## Other experiments
+
+- **Franka Skittles (DINO-WM, Dreamer):** see `REPRODUCE.md`.
+- **Policy-agnostic safety filters, state-space Dubins** (exact dynamics and grid ground truth; nominal vs adversarial vs
+  random training data, margin-structured values, worst-case robustness tests; runs locally or as a SLURM array):
+  see `experiments/dubins_pa/README.md`.
 
 ## Acknowledgements
 

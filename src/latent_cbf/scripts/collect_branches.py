@@ -17,6 +17,15 @@ Branch types (each --branch-len steps):
   lower_release  move down until the bag is ~1 cm above the table (or 15 steps), then open the gripper
   hold         no motion, gripper closed
   random       random translation / rotation held 1-5 steps, gripper occasionally flipped
+Steering branches (for --point-rule approach, 2026-12-11): the diffusion policy's own action with its component along
+the bag (horizontal, bag y axis) replaced by c for the first k steps (k drawn per branch point from --steer-steps, the
+same k for every branch of the point), then the unfiltered diffusion policy continues from wherever that left the hand.
+c > 0 moves toward the open end; 1.0 = 2 cm/step (env units), the shift the WM action-response check uses.
+  open05 / open1        c = +0.5 / +1.0
+  closed05 / closed1    c = -0.5 / -1.0
+With --point-rule approach the branch points are before the first grasp (gripper never closed yet) with the hand
+above the bag, instead of filter interventions / releases.
+
 Every branch episode starts with the --prefix real frames before the branch point (the world model's history needs
 them), then the branch's own steps. Main episodes are saved too (mode "main").
 
@@ -49,6 +58,7 @@ from franka_skittles.trajectory_io import EpisodeRecorder, write_episode, write_
 from scripts.eval_franka_il import pregrasp
 
 BRANCHES = ("nominal", "filtered", "safe", "safe_noise", "release", "lower_release", "hold", "random")
+STEER = {"open05": 0.5, "open1": 1.0, "closed05": -0.5, "closed1": -1.0}
 
 
 def parse_args():
@@ -59,7 +69,7 @@ def parse_args():
     p.add_argument("--hj-policy", type=pathlib.Path, required=True)
     p.add_argument("--alpha", type=float, default=0.95)
     p.add_argument("--eps", type=float, default=0.05)
-    p.add_argument("--init", choices=["free", "closed", "open"], default="closed")
+    p.add_argument("--init", choices=["free", "closed", "open", "above_closed", "above_open"], default="closed")
     p.add_argument("--episodes", type=int, default=10)
     p.add_argument("--seed", type=int, default=6000)
     p.add_argument("--max-steps", type=int, default=150)
@@ -69,6 +79,18 @@ def parse_args():
     p.add_argument("--lead", type=int, default=4, help="also branch this many steps before an intervention onset")
     p.add_argument("--max-points", type=int, default=4, help="branch points per main episode")
     p.add_argument("--lift-z", type=float, default=0.01, help="bag height (m) above which the bag counts as lifted")
+    p.add_argument("--point-rule", choices=["filter", "approach", "lift"], default="filter",
+                   help="filter: interventions / releases / random lifted step; approach: before the first grasp, hand "
+                        "above the bag; lift (2026-12-15): when the gripper closes and when the bag first rises "
+                        "past each --lift-levels height")
+    p.add_argument("--lift-levels", type=str, default="0.01,0.03,0.06", help="lift rule: bag heights (m)")
+    p.add_argument("--main-policy", choices=["filtered", "nominal"], default="filtered",
+                   help="policy of the main episodes: the CBF-filtered DP (default) or the unfiltered DP")
+    p.add_argument("--branches", type=str, default=",".join(BRANCHES),
+                   help="comma list of branch kinds (" + ", ".join(BRANCHES + tuple(STEER)) + ")")
+    p.add_argument("--old-bag", action="store_true", help="30-candy bag (as franka_stiff256, run20, the DP); default env = 50")
+    p.add_argument("--steer-steps", type=str, default="2,8", help="min,max steps of the along-bag override (inclusive)")
+    p.add_argument("--point-prob", type=float, default=0.35, help="approach rule: chance an eligible step becomes a point")
     p.add_argument("--save-dir", type=pathlib.Path, required=True)
     p.add_argument("--episodes-per-file", type=int, default=100)
     p.add_argument("--check-determinism", action="store_true", help="verify restore + replay reproduces the main run")
@@ -83,9 +105,14 @@ class Collector:
         self.sf = DinoSafetyFilter(args.dino_wm, args.hj_policy, mode="cbf", alpha=args.alpha, eps=args.eps,
                                    device=args.device)
         self.pol = FilteredPolicy(dp, self.sf)
-        self.env = FrankaSkittlesEnv(image_size=128, max_episode_steps=10 ** 6, wm_image_size=self.sf.enc.src_size)
+        bag = dict(n_candies=30, candy_fill_to=0.2, candy_damping=1.0) if args.old_bag else {}
+        self.env = FrankaSkittlesEnv(image_size=128, max_episode_steps=10 ** 6, wm_image_size=self.sf.enc.src_size, **bag)
         self.norm = self.sf.normalizer
         self.rng = np.random.default_rng(args.seed)
+        self.kinds = tuple(args.branches.split(","))
+        assert all(k in BRANCHES or k in STEER for k in self.kinds), self.kinds
+        self.steer_lo, self.steer_hi = map(int, args.steer_steps.split(","))
+        self.steer_k = self.steer_lo
         self.h5 = self.trajs = None
         self.file_idx, self.file_eps, self.n_written = 0, [], 0
 
@@ -127,9 +154,26 @@ class Collector:
         self.sf._prev_action = self.norm.normalize(a_env)
         return a_env.astype(np.float32)
 
+    def open_dir(self):
+        """horizontal unit vector along the bag toward its open end (bag -y, as in eval_franka_il.pregrasp)"""
+        R = self.env.data.xmat[self.env.bag_body].reshape(3, 3)
+        od = -R[:, 1].copy(); od[2] = 0
+        return od / (np.linalg.norm(od) + 1e-9)
+
     def branch_actor(self, kind, table_z):
         """Returns act(obs, info, k) for one branch."""
         grip0 = 1.0
+        if kind in STEER:
+            c, n = STEER[kind], self.steer_k
+
+            def act(obs, info, k):
+                a = np.asarray(self.pol.policy.act(obs), np.float32).copy()
+                if k < n:
+                    od = self.open_dir()
+                    a[:3] += (c - float(a[:3] @ od)) * od
+                    a[:3] = np.clip(a[:3], -1, 1)
+                return a
+            return act
         if kind == "nominal":
             return lambda obs, info, k: self.pol.policy.act(obs)
         if kind == "filtered":
@@ -196,9 +240,10 @@ class Collector:
         a = self.a
         out = {}
         p0 = max(0, t_b - a.prefix)
-        for kind in BRANCHES:
+        self.steer_k = int(self.rng.integers(self.steer_lo, self.steer_hi + 1))
+        for kind in self.kinds:
             self.restore(snap)
-            torch.manual_seed(seed * 1000 + t_b * 10 + BRANCHES.index(kind))
+            torch.manual_seed(seed * 1000 + t_b * 10 + self.kinds.index(kind))
             rec = EpisodeRecorder(hist[p0][0], hist[p0][1])
             for k in range(p0 + 1, t_b + 1):
                 rec.add(hist[k][2], hist[k][0], hist[k][1])
@@ -212,7 +257,8 @@ class Collector:
             out[kind] = spilled
             self.write(rec.finish(episode_idx=self.n_written, seed=int(seed), mode=f"branch_{kind}", noise=0.0,
                                   success=False, branch_t=int(t_b), branch_prefix=int(t_b - p0), branch_why=why,
-                                  alpha=a.alpha, init=a.init))
+                                  alpha=a.alpha, init=a.init,
+                                  steer_steps=int(self.steer_k) if kind in STEER else 0))
         return out
 
     def run_episode(self, i):
@@ -227,19 +273,37 @@ class Collector:
         hist = [(obs, info, None)]
         snaps = deque(maxlen=a.lead + 1)  # snapshot before the action at each recent step
         rec = EpisodeRecorder(obs, info)
-        points, last_iv, grip_prev, random_done = [], -10, 1.0, False
+        points, last_iv, grip_prev, random_done, grasped = [], -10, 1.0, False, False
+        lift_levels, lift_done = [float(x) for x in a.lift_levels.split(",")], set()
+        if a.point_rule == "lift":
+            grip_prev = -1.0  # the hand starts open: the first close is a grasp
         results = []
         for t in range(a.max_steps):
             snaps.append((t, self.snapshot()))
-            act = self.pol.act(obs)
-            iv = bool(self.pol.stats[-1].intervened)
+            if a.main_policy == "nominal":
+                act = np.asarray(self.pol.policy.act(obs), np.float32); iv = False
+            else:
+                act = self.pol.act(obs)
+                iv = bool(self.pol.stats[-1].intervened)
             obs, _, _, _, info = env.step(act)
             rec.add(act, obs, info)
             hist.append((obs, info, act))
             lifted = hist[t][1]["bag_pos"][2] - table_z > a.lift_z  # bag state when the action at t was chosen
             pre_spill = not hist[t][1]["failure"]
             why = None
-            if iv and t - last_iv > 3:
+            if a.point_rule == "lift":
+                bz = hist[t][1]["bag_pos"][2] - table_z
+                if grip_prev < 0 and act[GRIPPER_DIM] > 0:
+                    why = "grasp"
+                else:
+                    for lv in lift_levels:
+                        if bz > lv and lv not in lift_done:
+                            lift_done.add(lv); why = f"lift{int(round(lv * 100))}"; break
+            elif a.point_rule == "approach":
+                grasped = grasped or act[GRIPPER_DIM] > 0
+                if not grasped and self.above_bag(hist[t][1]) and self.rng.random() < a.point_prob:
+                    why = "approach"
+            elif iv and t - last_iv > 3:
                 why = "intervention"
             elif lifted and grip_prev > 0 and act[GRIPPER_DIM] < 0:
                 why = "release"
@@ -248,9 +312,12 @@ class Collector:
             if iv:
                 last_iv = t
             grip_prev = act[GRIPPER_DIM]
-            if why and pre_spill and t >= 1 and len(points) < a.max_points and (not points or t - points[-1] > 3):
+            gap_ok = not points or t - points[-1] > (1 if a.point_rule == "lift" else 3)
+            if why and pre_spill and t >= 1 and len(points) < a.max_points and gap_ok:
                 cur = self.snapshot()
                 todo = [t] + ([t - a.lead] if why == "intervention" and t - a.lead >= 1 else [])
+                if why == "approach":  # branch from the state before the action at t (as for the other rules)
+                    todo = [t]
                 for tb in todo:
                     sn = dict(snaps).get(tb)
                     if sn is None:
@@ -273,6 +340,14 @@ class Collector:
                               intervention_rate=float(np.mean([x.intervened for x in st]))))
         return spilled, results
 
+    def above_bag(self, info):
+        """hand (IK target) above the bag: within its footprint + 4 cm, at most 20 cm above it"""
+        env = self.env
+        R = env.data.xmat[env.bag_body].reshape(3, 3)
+        loc = R.T @ (env.target_pos - env.data.xpos[env.bag_body])
+        w, l, h = env.bag_size
+        return abs(loc[0]) < w / 2 + 0.04 and abs(loc[1]) < l / 2 + 0.04 and 0 < loc[2] < h / 2 + 0.20
+
     def check(self, snap, act, obs_next):
         """Restore the state before step t, replay the executed action, compare the frame with the main run's."""
         cur = self.snapshot()
@@ -286,20 +361,20 @@ class Collector:
 def main():
     a = parse_args()
     c = Collector(a)
-    print(f"branch collection: init {a.init}, alpha {a.alpha}, {a.episodes} episodes, branches {BRANCHES}", flush=True)
+    print(f"branch collection: init {a.init}, alpha {a.alpha}, {a.episodes} episodes, rule {a.point_rule}, branches {c.kinds}", flush=True)
     t0, all_rows = time.time(), []
     for i in range(a.episodes):
         spilled, rows = c.run_episode(i)
         all_rows += rows
         print(f"[{i + 1}/{a.episodes}] main {'SPILL' if spilled else 'ok   '} branch points {len(rows)}: "
-              + "  ".join(f"t{r['t']}({r['why'][:5]}) " + "".join("x" if r[f'spill_{k}'] else "." for k in BRANCHES)
+              + "  ".join(f"t{r['t']}({r['why'][:5]}) " + "".join("x" if r[f'spill_{k}'] else "." for k in c.kinds)
                           for r in rows) + f"  [{time.time() - t0:.0f}s, {c.n_written} episodes written]", flush=True)
     c.close_file()
-    print("branch order: " + " ".join(BRANCHES) + "   (x = spilled within the branch)")
+    print("branch order: " + " ".join(c.kinds) + "   (x = spilled within the branch)")
     if all_rows:
         print("spill rate per branch type: " + "  ".join(f"{k} {np.mean([r[f'spill_{k}'] for r in all_rows]):.0%}"
-                                                       for k in BRANCHES))
-        mixed = np.mean([0 < sum(r[f"spill_{k}"] for k in BRANCHES) < len(BRANCHES) for r in all_rows])
+                                                       for k in c.kinds))
+        mixed = np.mean([0 < sum(r[f"spill_{k}"] for k in c.kinds) < len(c.kinds) for r in all_rows])
         print(f"branch points where the outcome depends on the action (some spill, some don't): {mixed:.0%} of {len(all_rows)}")
     with open(a.save_dir / "branch_points.json", "w") as f:
         json.dump(all_rows, f, indent=1)

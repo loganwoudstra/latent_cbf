@@ -297,7 +297,7 @@ class DinoWM3(DinoWM):
     Same step / rollout / margin interface as DinoWM (the margin is the paper's mean-pooled head)."""
 
     def __init__(self, n_act=7, n_prop=8, n_tok=256, d_vis=N_CAM * D_DINO, act_emb=10, depth=6, heads=16, mlp=2048,
-                 hist=3, margin_std=False, margin_head="mean", act_add=False):
+                 hist=3, margin_std=False, margin_head="mean", act_add=False, prop_res=False):
         """act_emb / act_add are an action-strength test (logs/run_act_strength.sh), not the paper: act_emb is the width
         of the action embedding concatenated to every patch (paper 10; 0 = none); act_add additionally projects the
         action to the full token width d with an MLP and ADDS it to every patch token."""
@@ -308,6 +308,12 @@ class DinoWM3(DinoWM):
         if act_emb > 0:
             self.act_enc = nn.Linear(n_act, act_emb)
         self.act_add = nn.Sequential(nn.Linear(n_act, d), nn.GELU(), nn.Linear(d, d)) if act_add else None
+        # prop_res (2026-12-17, not the paper): predict the proprio CHANGE, plus a direct linear action -> change path
+        # (zero init), instead of the absolute next proprio through a 10-d action embedding. Learned, no kinematics.
+        self.prop_res = prop_res
+        if prop_res:
+            self.act_prop = nn.Linear(n_act, n_prop)
+            nn.init.zeros_(self.act_prop.weight); nn.init.zeros_(self.act_prop.bias)
         self.pos = nn.Parameter(torch.zeros(1, hist, n_tok, d))
         nn.init.trunc_normal_(self.pos, std=0.02)
         self.blocks = nn.ModuleList([Block3(d, heads, 64, mlp) for _ in range(depth)])
@@ -345,7 +351,10 @@ class DinoWM3(DinoWM):
         for b in self.blocks:
             x = b(x, m)
         y = self.out(self.norm(x)).view(B, T, N, -1)
-        return y[..., :self.d_vis], y[..., self.d_vis:].mean(2)
+        p_out = y[..., self.d_vis:].mean(2)
+        if self.prop_res:
+            p_out = prop.float() + p_out + self.act_prop(act.float())
+        return y[..., :self.d_vis], p_out
 
 
 def make_encoder(wm, device="cuda"):
@@ -417,6 +426,46 @@ def hj_obs(wm: DinoWM, tok, prop_n, prop_prev_n):
     return hj_obs_and_margin(wm, tok, prop_n, prop_prev_n)[0]
 
 
+def imagine_env_actions(wm, tok_ctx, prop_ctx, act_ctx, env_acts):
+    """Imagine through `wm` with env-rate normalised actions env_acts (B, T, 7), for any frameskip F (wm.frameskip):
+    one WM step per F env actions (concatenated). tok_ctx / prop_ctx: (B, hist, ...) context frames F env steps apart;
+    act_ctx: (B, hist-1, 7F) the (concatenated) actions between them. Yields (env step reached, tok, prop, prev prop)
+    after each WM step; prev prop is the frame F env steps earlier."""
+    F = getattr(wm, "frameskip", 1); H = wm.hist
+    tok, prop, act = tok_ctx, prop_ctx, act_ctx
+    for j in range(env_acts.shape[1] // F):
+        a = env_acts[:, j * F:(j + 1) * F].reshape(len(env_acts), 1, 7 * F)
+        acts = torch.cat([act, a], 1)[:, -H:]
+        with torch.autocast("cuda", dtype=torch.bfloat16):
+            t_, p_ = wm.step(tok[:, -H:], prop[:, -H:], acts)
+        tok = torch.cat([tok, t_[:, None].to(tok.dtype)], 1)[:, -H:]
+        prop = torch.cat([prop, p_[:, None].float()], 1)[:, -H:]; act = acts[:, -(H - 1):]
+        yield (j + 1) * F, tok[:, -1], prop[:, -1], prop[:, -2]
+
+
+@torch.no_grad()
+def h5_context(wm, enc, g, p, norm, device="cuda"):
+    """WM context at frame p of an HDF5 trajectory group g for any frameskip F: frames p-(hist-1)F .. p (F apart;
+    frames before 0 = frame 0 with zero actions, as at an episode start), the concatenated normalised actions between
+    them, and the previous-proprio frame p-F used by hj_obs. Returns tok (1,hist,..), prop (1,hist,8), act (1,hist-1,7F),
+    env-rate normalised actions from p on (1,T-p,7)."""
+    import numpy as np
+    F, H = getattr(wm, "frameskip", 1), wm.hist
+    fk, wk = enc.h5_keys
+    idx = [max(p - F * (H - 1 - i), 0) for i in range(H)]
+    u, inv = np.unique(idx, return_inverse=True)  # h5py needs strictly increasing indices (frame 0 may repeat)
+    tok = enc(g[fk][u][inv], g[wk][u][inv])[None]
+    prop = wm.norm_prop(torch.as_tensor(g["states"][u][inv].astype(np.float32), device=device))[None]
+    A = norm.normalize(g["actions"][:]).astype(np.float32)
+    z = norm.normalize(np.zeros(7, np.float32)).astype(np.float32)
+    acts = []
+    for i in range(H - 1):
+        t0 = p - F * (H - 1 - i)
+        acts.append(np.concatenate([A[t] if t >= 0 else z for t in range(t0, t0 + F)]))
+    act = torch.as_tensor(np.stack(acts), device=device)[None]
+    return tok, prop, act, torch.as_tensor(A[p:], device=device)[None]
+
+
 def load_dino_wm(run_dir, device="cuda"):
     """DinoWM from a dino_wm_train.py run directory, plus its margin scale (median |l| over real training frames,
     written by wm_ddpg.py: HJ rewards are tanh(l / scale), so they are not saturated at +-1 like tanh(l))."""
@@ -426,8 +475,11 @@ def load_dino_wm(run_dir, device="cuda"):
     if ck["args"].get("arch") == "dino3":
         wm = DinoWM3(depth=int(ck["args"].get("depth", 6)), margin_std=bool(ck["args"].get("margin_std", False)),
                      margin_head=ck["args"].get("margin_head", "mean"),
-                     act_emb=int(ck["args"].get("act_emb", 10)), act_add=bool(ck["args"].get("act_add", False))).to(device)
+                     act_emb=int(ck["args"].get("act_emb", 10)), act_add=bool(ck["args"].get("act_add", False)),
+                     prop_res=bool(ck["args"].get("prop_res", False)),
+                     n_act=7 * int(ck["args"].get("frameskip", 1))).to(device)
         wm.img_src = int(ck["args"].get("img_src", 128))  # stored frame resolution the encoder reads
+        wm.frameskip = int(ck["args"].get("frameskip", 1))  # env steps per WM step; action = F env actions concatenated
         wm.load_state_dict(ck["model"]); wm.eval()
         p = run_dir / "margin_scale.json"
         return wm, (json.load(open(p))["scale"] if p.exists() else None)
