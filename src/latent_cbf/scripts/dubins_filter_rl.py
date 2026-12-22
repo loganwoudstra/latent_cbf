@@ -295,6 +295,7 @@ def main(a):
     rb = Replay(a.replay)
     adv_rb = Replay(a.adv_replay) if (a.adv_rounds or a.bust_collects) else None  # adversary / control data (2026-12-19)
     off = None
+    crash_rb = Replay(a.crash_cap) if a.crash_frac > 0 else None  # --crash-frac (2026-12-22): states shortly before real crashes
     if a.offline_eps:
         Xo, Go, Ao, X2o = near_miss_data(a.offline_eps, Vstar); off = Replay(len(Xo)); off.add(Xo, Go, Ao, X2o)
         vo = D.interp(Vstar, Xo)
@@ -304,6 +305,8 @@ def main(a):
     def sample_states_mix(k):
         """safety training states: a share from the offline data (kept forever, as Recovery RL's D_offline)."""
         parts = []
+        if crash_rb is not None and crash_rb.n > 0:  # fixed share from the last --crash-k states before observed crashes
+            kc = int(round(k * a.crash_frac)); parts.append(crash_rb.sample(kc)); k -= kc
         if adv_rb is not None and adv_rb.n > 0 and a.adv_frac > 0:  # share from the adversary / control data
             ka = int(round(k * a.adv_frac)); parts.append(adv_rb.sample(ka)); k -= ka
         if off is None: parts.append(rb.sample(k))
@@ -789,29 +792,32 @@ def main(a):
         """--greedy-adv (2026-12-21): the adversary proposes argmin over the 21 turn rates of V_adv at the FILTERED next state
         (absorbing: a failed next state is valued at its margin). No trained actor, no gradient through the filter. Va is a
         submodule so population snapshots freeze it; the filter (Vf, pif) is read from the enclosing scope (always current)."""
-        def __init__(self, Va):
-            super().__init__(); self.Va = Va
+        def __init__(self, Va, bonus=0.0):
+            super().__init__(); self.Va = Va; self.bonus = bonus
         @torch.no_grad()
         def forward(self, s, g=None):
-            return A21[adv_next_values(self.Va, s).argmin(1)]
+            return A21[adv_next_values(self.Va, s, self.bonus).argmin(1)]
 
-    def adv_next_values(Vcrit, s):
-        """[N, 21]: value of each proposal = V_adv (or l~ at a failure) at the state the filter's correction leads to."""
+    def adv_next_values(Vcrit, s, bonus=0.0):
+        """[N, 21]: value of each proposal = V_adv (or l~ at a failure) at the state the filter's correction leads to.
+        bonus > 0 (--adv-bonus, action choice only): minus bonus * max(0, V_safe - V_adv) at a non-failed next state."""
         # 2026-12-21: all 21 proposals in ONE filter call (was a loop of 21 calls: ~20x slower on the GPU, same result)
         n, K = len(s), len(A21)
         with torch.no_grad():
             psr = pif(s).repeat(K)                         # pi_safe once per state, shared by the 21 proposals
             sr = s.repeat(K, 1); ar = A21.repeat_interleave(n)  # proposal-major: rows k*n .. k*n+n-1 = proposal k
             x2 = fx(sr, cbf_filter(Vf, lambda _: psr, sr, ar, a.alpha)[0]); l2 = D.lmap(x2)
-            v = torch.where(D.margin(x2) < 0, l2, Vcrit(x2, G_ADV.expand(len(x2), -1)))
+            va = Vcrit(x2, G_ADV.expand(len(x2), -1)); v = torch.where(D.margin(x2) < 0, l2, va)
+            if bonus > 0: v = v - bonus * torch.where(D.margin(x2) < 0, torch.zeros_like(va), (Vf(x2) - va).clamp(min=0))
         return v.view(K, n).t()
 
-    def new_adversary():
+    def new_adversary(bonus=0.0):
+        """bonus: --adv-bonus for the TRAINING adversary only (data policy); fresh test adversaries get none (pure attack)."""
         Va = (MarginTaskCritic() if a.adv_v_param == "margin" else TaskCritic()).to(dev)
         Va_t = copy.deepcopy(Va).requires_grad_(False)
-        pa = GreedyAdv(Va) if a.greedy_adv else TaskActor().to(dev)
+        pa = GreedyAdv(Va, bonus) if a.greedy_adv else TaskActor().to(dev)
         return dict(pa=pa, Va=Va, Va_t=Va_t, opt_a=None if a.greedy_adv else torch.optim.Adam(pa.parameters(), lr=a.adv_lr),
-                    opt_v=torch.optim.Adam(Va.parameters(), lr=3e-4))
+                    opt_v=torch.optim.Adam(Va.parameters(), lr=3e-4), bonus=bonus)
 
     def adv_pol(pa):
         return lambda s, g: pa(s, G_ADV.expand(len(s), -1))
@@ -832,13 +838,15 @@ def main(a):
             lc = ((Va(s, g) - R) ** 2).mean(); A["opt_v"].zero_grad(); lc.backward(); A["opt_v"].step()
             polyak(Va_t, Va, a.tau)
             return 0.0, lc.item()
-        rew, cont, vals, sts, ells = [], [], [], [], []
+        rew, cont, vals, sts, ells, bon = [], [], [], [], [], []
         alive = torch.ones(len(s), device=dev)
         for _ in range(a.h_task):
             act = pa(s, g)
             a_ex, w_ex, _, _, _ = cbf_filter(Vf, pif, s, act, a.alpha)
             act_exec = w_ex * act + (a_ex - w_ex * act).detach()
             s2 = fx(s, act_exec); m2 = D.margin(s2); fail = m2 < 0
+            if A.get("bonus", 0.0) > 0:  # --adv-bonus (2026-12-22): reach states the filter thinks safe but V_adv expects to win
+                bon.append(alive * (~fail).float() * (Vf(s2) - Va_t(s2, g)).clamp(min=0))
             r = -a.adv_shape * m2.clamp(-0.5, 1.5) + a.adv_fail_bonus * fail.float()
             sts.append(s.detach()); vals.append(Va_t(s, g)); rew.append(r * alive); ells.append(D.lmap(s))
             c = alive * (~fail).float(); cont.append(c); alive = c; s = s2
@@ -861,6 +869,7 @@ def main(a):
         Rs = torch.stack(Rs[::-1])
         w = torch.cumprod(torch.cat([torch.ones(1, len(s), device=dev)] + ([torch.stack(cont[:-1])] if len(cont) > 1 else [])), 0).detach()
         la = (w * Rs).mean() if a.adv_reward == "hj" else -(w * Rs).mean()  # hj: minimize the outcome
+        if bon: la = la - A["bonus"] * (w * torch.stack(bon)).mean()  # actor objective only; the critic target Rs has no bonus
         A["opt_a"].zero_grad(); la.backward(); A["opt_a"].step()
         v = Va(torch.stack(sts).reshape(-1, 3), g.repeat(a.h_task, 1)).view(a.h_task, -1)
         lc = (w * (v - Rs.detach()) ** 2).mean(); A["opt_v"].zero_grad(); lc.backward(); A["opt_v"].step()
@@ -877,6 +886,8 @@ def main(a):
         if "s" not in adv_env:
             adv_env["s"], adv_env["g"] = reset(a.n_env, Vstar); adv_env["t"] = torch.zeros(a.n_env, device=dev)
         s, t, gl = adv_env["s"], adv_env["t"], adv_env["g"]; eps = fails = 0
+        if crash_rb is not None and "h" not in adv_env: adv_env["h"] = s[:, None].repeat(1, a.crash_k, 1)
+        hist = adv_env.get("h")
         for _ in range(n_steps):
             REGION["steps"] += len(s); REGION["right"] += int((s[:, 0] > 0).sum())
             REGION["right_top"] += int(((s[:, 0] > 0) & (s[:, 1] > 0)).sum()); REGION["right_bot"] += int(((s[:, 0] > 0) & (s[:, 1] < 0)).sum())
@@ -885,6 +896,13 @@ def main(a):
             ex = cbf_filter(Vf, pif, s, act, a.alpha)[0]
             s2 = D.f(s, ex); _, fail, reach = step_outcome(s, s2, gl)
             (buf if buf is not None else adv_rb).add(s, gl, ex, s2)  # the episode's goal (used by a nominal in safety_update)
+            if hist is not None:  # --crash-frac: keep each env's last crash_k states; on a real crash, store this episode's part
+                hist = torch.cat([hist[:, 1:], s[:, None]], 1)
+                if fail.any():
+                    L = (t[fail] + 1).clamp(max=a.crash_k)
+                    msk = torch.arange(a.crash_k, device=dev)[None] >= (a.crash_k - L)[:, None]
+                    Xc = hist[fail][msk]; Gc = gl[fail][:, None].expand(-1, a.crash_k, -1)[msk]
+                    crash_rb.add(Xc, Gc, torch.zeros(len(Xc), device=dev), Xc)
             if not GOAL_ENDS["on"]: reach = torch.zeros_like(reach)  # adversary / sticky: episodes end only at failure / timeout
             t = t + 1; done = fail | reach | (t >= a.ep_len); eps += int(done.sum()); fails += int(fail.sum())
             if done.any():
@@ -892,6 +910,7 @@ def main(a):
                 t = torch.where(done, torch.zeros_like(t), t)
             s = s2
         adv_env["s"], adv_env["t"], adv_env["g"] = s, t, gl
+        if hist is not None: adv_env["h"] = hist
         return eps, fails
 
     def sticky_policy():
@@ -983,7 +1002,7 @@ def main(a):
                 s0, g0 = D.eval_starts(300, viab, ra, g2, BANDS[band])
                 outt[name] = eval_policy(load_policy(parts[0], mirror), s0, g0, True)
             return outt
-        A = new_adversary() if a.adv_policy == "learned" else None
+        A = new_adversary(a.adv_bonus) if a.adv_policy == "learned" else None
         ROLL["pol"] = (lambda x, g=None: A["pa"](x, G_ADV.expand(len(x), -1))) if A is not None else None
         ROLL["det"] = A is not None and a.adv_pop == 0  # deterministic single adversary: rollouts compute it only where used
         pol = (lambda s, g: A["pa"](s, G_ADV.expand(len(s), -1))) if A is not None else STICKY
@@ -1035,6 +1054,8 @@ def main(a):
                       POP=[p_.state_dict() for p_ in POP],
                       rb=dict(n=rb.n, i=rb.i, s=rb.s[:rb.n].cpu(), g=rb.g[:rb.n].cpu(), a=rb.a[:rb.n].cpu(), s2=rb.s2[:rb.n].cpu()),
                       adv_env=cpu(adv_env), sticky=cpu(STICKY.st), pis_cnt=PIS_CNT["n"],
+                      crash_rb=None if crash_rb is None else dict(n=crash_rb.n, i=crash_rb.i, s=crash_rb.s[:crash_rb.n].cpu(),
+                                                                   g=crash_rb.g[:crash_rb.n].cpu()),
                       rng=torch.get_rng_state(), cuda_rng=torch.cuda.get_rng_state() if cuda else None)
             tmp = RES.with_name(RES.name + ".tmp"); torch.save(st, tmp); tmp.replace(RES)
         start = 1
@@ -1057,6 +1078,9 @@ def main(a):
             adv_env.clear(); adv_env.update({k: v.to(dev) for k, v in st["adv_env"].items()})
             STICKY.st.clear(); STICKY.st.update({k: v.to(dev) for k, v in st["sticky"].items()})
             PIS_CNT["n"] = st["pis_cnt"]; log = st["log"]; res["concurrent"] = log; t0 = time.time() - st["sec"]
+            if crash_rb is not None and st.get("crash_rb") is not None:
+                c_ = st["crash_rb"]; crash_rb.s[:c_["n"]] = c_["s"].to(dev); crash_rb.g[:c_["n"]] = c_["g"].to(dev)
+                crash_rb.n, crash_rb.i = c_["n"], c_["i"]
             torch.set_rng_state(st["rng"])
             if cuda and st["cuda_rng"] is not None: torch.cuda.set_rng_state(st["cuda_rng"])
             start = st["it"] + 1
@@ -1078,6 +1102,7 @@ def main(a):
                 reg = {k_: REGION[k_] / max(1, REGION["steps"]) for k_ in ("right", "right_top", "right_bot")}
                 succ = eval_policy(adv_pol(A["pa"]), s_adv, g_adv, True)["fail"] if A is not None else None
                 rec = dict(iter=it, safety_updates=it * a.conc_safety_updates, real_steps=rb.n, train_fail_per_ep=f_ / max(1, e),
+                           crash_states=None if crash_rb is None else crash_rb.n,
                            real_step_share=reg, adv_success=succ, loss_v=lv, tests=run_tests(), grid=grid_metrics(),
                            vgap=vgap() if A is not None else None, sec=time.time() - t0)
                 log.append(rec); gr = rec["grid"]
@@ -1255,6 +1280,12 @@ if __name__ == "__main__":
     ap.add_argument("--concurrent", type=int, default=0, help="1: LatentCBF training with the nominal replaced by an "
                     "adversary (or --adv-policy sticky) trained at the same time, from scratch (2026-12-19)")
     ap.add_argument("--conc-iters", type=int, default=100)
+    ap.add_argument("--adv-bonus", type=float, default=0.0, help="training adversary's action choice gets + bonus * "
+                    "max(0, V_safe - V_adv) at its filtered next state (disagreement seeking); critic targets unchanged (2026-12-22)")
+    ap.add_argument("--crash-frac", type=float, default=0.0, help="share of V_safe's rollout start states drawn from the last "
+                    "--crash-k states before real crashes in online collection (through the filter) (2026-12-22)")
+    ap.add_argument("--crash-k", type=int, default=20)
+    ap.add_argument("--crash-cap", type=int, default=20000, help="crash-state buffer size (keeps the most recent)")
     ap.add_argument("--resume", type=int, default=0, help="--concurrent: continue from <tag>_resume.pt if it exists (saved "
                     "after every iteration: networks, targets, optimizers, replay, envs, RNG) (2026-12-21)")
     ap.add_argument("--greedy-safe", type=int, default=0, help="1: pi_safe = argmax over 21 turn rates of V_safe's score "
