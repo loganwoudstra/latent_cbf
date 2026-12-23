@@ -40,7 +40,7 @@ def _demo_worker(args):
     for _ in range(n_ep):
         if hasattr(ctrl, "reset"): ctrl.reset()
         s = np.array([rng.uniform(*starts[0]), rng.uniform(*starts[1]), rng.uniform(*starts[2])])
-        g = np.array([GOAL_X, rng.uniform(*band)])
+        g = np.array([D.GOAL_X, rng.uniform(*band)])
         S, A, outcome = [s.copy()], [], "timeout"
         for _ in range(ep_len):
             info = {"agent_position": s[:2], "agent_orientation": s[2]}

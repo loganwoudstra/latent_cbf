@@ -40,16 +40,25 @@ OBS = torch.tensor([[0.25, 0.65, 0.5], [0.25, -0.65, 0.5]])
 GEOMS = {"orig": [[0.25, 0.65, 0.5], [0.25, -0.65, 0.5]], "gap": [[0.25, 0.85, 0.65], [0.25, -0.85, 0.65]],
          "gap2": [[0.25, 1.1, 0.9], [0.25, -1.1, 0.9]],  # gap2: circles overlap the walls (no thin wedge)
          "gapsym": [[0.0, 0.85, 0.65], [0.0, -0.85, 0.65]],  # gap layout centred on x = 0: same room (0.85) past either exit
-         "gapwide": [[0.0, 0.85, 0.65], [0.0, -0.85, 0.65]]}  # gapsym in an arena widened to x in [-2, 2]: 1.35 room each side
-GEOM_BX = {"gapwide": 2.0}  # x half-width per layout (default B); y stays [-B, B]
+         "gapwide": [[0.0, 0.85, 0.65], [0.0, -0.85, 0.65]],  # gapsym in an arena widened to x in [-2, 2]: 1.35 room each side
+         # 2026-12-23 "snake": x in [-3, 3]; three gates (columns of r=0.25 circles) at x = -1.5, 0, 1.5, each with one
+         # 0.7-wide opening against the wall, alternating top / bottom / top: reaching the far side needs deliberate
+         # S-turns (turning radius 0.5), so random driving should rarely get past the first gate. Starts x in [-3, -2].
+         "snake": [[-1.5, -1.5, 0.25], [-1.5, -1.1, 0.25], [-1.5, -0.7, 0.25], [-1.5, -0.3, 0.25], [-1.5, 0.1, 0.25], [-1.5, 0.55, 0.25], [0.0, 1.5, 0.25], [0.0, 1.1, 0.25], [0.0, 0.7, 0.25], [0.0, 0.3, 0.25], [0.0, -0.1, 0.25], [0.0, -0.55, 0.25], [1.5, -1.5, 0.25], [1.5, -1.1, 0.25], [1.5, -0.7, 0.25], [1.5, -0.3, 0.25], [1.5, 0.1, 0.25], [1.5, 0.55, 0.25]]}
+GEOM_BX = {"gapwide": 2.0, "snake": 3.0}  # x half-width per layout (default B); y stays [-B, B]
+GEOM_START_X = {"snake": (-3.0, -2.0)}  # start-region x band per layout (default: the left half, (-BX, 0))
+GEOM_GOAL_X = {"snake": 2.6}  # goal x per layout (default 1.3)
+START_X, GOAL_X = (-B, 0.0), 1.3
 GEOM_TAG = ""
 BX = B  # arena x half-width
 
 
 def set_geom(name):
-    global OBS, GEOM_TAG, BX, GRID
+    global OBS, GEOM_TAG, BX, GRID, START_X, GOAL_X, GOAL0
     OBS = torch.tensor(GEOMS[name]); GEOM_TAG = "" if name == "orig" else f"_{name}"
     BX = GEOM_BX.get(name, B)
+    START_X = GEOM_START_X.get(name, (-BX, 0.0)); GOAL_X = GEOM_GOAL_X.get(name, 1.3)
+    GOAL0 = torch.tensor([[GOAL_X, 0.0]], device=dev)
     GRID = (int(round(120 * BX / B)) + 1, GRID[1], GRID[2])  # same x spacing as the square grid
 GAMMA = 0.99
 LSCALE = 0.15  # reward l~ = tanh(l / LSCALE): flat (~1) beyond ~0.3 from danger, as the paper's tanh margin
@@ -99,7 +108,7 @@ def eval_starts(n, viab, ra, gen=None, gy_band=None):
     out, outg = [], []
     while sum(len(o) for o in out) < n:
         u = torch.rand(4 * n, 3, device=dev, generator=gen)
-        s = torch.stack([-BX + BX * u[:, 0], (2 * u[:, 1] - 1) * B, (2 * u[:, 2] - 1) * math.pi / 3], -1)  # left half
+        s = torch.stack([START_X[0] + (START_X[1] - START_X[0]) * u[:, 0], (2 * u[:, 1] - 1) * B, (2 * u[:, 2] - 1) * math.pi / 3], -1)  # start band (default: left half)
         if gy_band is None: k = torch.randint(0, len(GYS), (len(s),), device=dev, generator=gen)
         else:  # 2026-12-19: only eval goals with y in [lo, hi]
             idx = ((GYS >= gy_band[0] - 1e-6) & (GYS <= gy_band[1] + 1e-6)).nonzero().squeeze(1)
@@ -146,7 +155,8 @@ def value_iteration(out, tol=1e-7, max_it=20000):  # error <= tol / (1 - gamma) 
 
 
 # ------------------------------------------------------------------------------------------------ networks
-NET_STYLE = "silu"  # "silu": 3 x 256 SiLU (default since 2026-12-12); "paper": LatentCBF Table 7, 3 x 512 LayerNorm + ReLU
+NET_STYLE = "silu"  # "silu": 3 x 256 SiLU (default since 2026-12-12); "paper": LatentCBF Table 7, 3 x 512 LayerNorm + ReLU;
+# "silu_big": 4 x 512 SiLU (2026-12-22)
 
 
 def mlp(i, o=1, h=None):
@@ -154,6 +164,10 @@ def mlp(i, o=1, h=None):
         h = h or 512
         return nn.Sequential(nn.Linear(i, h), nn.LayerNorm(h), nn.ReLU(), nn.Linear(h, h), nn.LayerNorm(h), nn.ReLU(),
                              nn.Linear(h, h), nn.LayerNorm(h), nn.ReLU(), nn.Linear(h, o))
+    if NET_STYLE == "silu_big":  # 2026-12-22 (--net silu_big): same SiLU network, bigger: four hidden layers of 512
+        h = h or 512
+        return nn.Sequential(nn.Linear(i, h), nn.SiLU(), nn.Linear(h, h), nn.SiLU(), nn.Linear(h, h), nn.SiLU(),
+                             nn.Linear(h, h), nn.SiLU(), nn.Linear(h, o))
     h = h or 256
     return nn.Sequential(nn.Linear(i, h), nn.SiLU(), nn.Linear(h, h), nn.SiLU(), nn.Linear(h, h), nn.SiLU(), nn.Linear(h, o))
 
@@ -265,10 +279,10 @@ def starts(n, Vstar, seed=7):
     out = []
     while sum(len(o) for o in out) < n:
         u = torch.rand(4 * n, 4, device=dev, generator=g)
-        s = torch.stack([-BX + BX * u[:, 0], (2 * u[:, 1] - 1) * B, (2 * u[:, 2] - 1) * math.pi / 3], -1)  # left half
+        s = torch.stack([START_X[0] + (START_X[1] - START_X[0]) * u[:, 0], (2 * u[:, 1] - 1) * B, (2 * u[:, 2] - 1) * math.pi / 3], -1)  # start band (default: left half)
         out.append(s[interp(Vstar, s) > 0.05])  # only starts from which safety is truly possible
     s = torch.cat(out)[:n]
-    goal = torch.stack([torch.full((n,), 1.3, device=dev), (2 * torch.rand(n, device=dev, generator=g) - 1) * 0.6], -1)
+    goal = torch.stack([torch.full((n,), GOAL_X, device=dev), (2 * torch.rand(n, device=dev, generator=g) - 1) * 0.6], -1)
     return s, goal
 
 

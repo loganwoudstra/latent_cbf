@@ -46,7 +46,7 @@ def main():
     W, its = undiscounted(S, L, nxt)
     torch.save(dict(V=W.cpu(), grid=D.GRID), out / f"viab{tag}.pt")
     print(f"viability: {its} its, W > 0.05 on {(W > 0.05).float().mean():.3f} of the grid ({time.time() - t0:.0f}s)", flush=True)
-    GOAL_R, GX = 0.2, 1.3; GY = torch.linspace(-0.6, 0.6, 13)
+    GOAL_R, GX = 0.2, D.GOAL_X; GY = torch.linspace(-0.6, 0.6, 13)
     ra = []
     for gy in GY.tolist():
         G = GOAL_R - torch.linalg.norm(S[..., :2] - torch.tensor([GX, gy], device=dev), dim=-1)

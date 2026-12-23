@@ -4,12 +4,13 @@
 #
 #   bash experiments/dubins_pa/run_one.sh <map: orig|gapwide> <method: nominal|adv|sticky> <seed> <outdir> [extra flags...]
 #
-# Defaults = the current main configuration (2026-12-21): no near-miss set, 20k random warm-up, 100k V_safe updates
-# (50 iterations x 2000), tau 0.02, one-step adversary (1000 updates / iteration), adversary trained on V_safe's rollout
+# Defaults = the current main configuration (2026-12-22): no near-miss set, 20k random warm-up, 100k V_safe updates
+# (50 iterations x 2000), tau 0.02, one-step adversary at 2:1 vs pi_safe (2000 adversary updates / iteration, pi_safe every
+# 2nd V_safe update; runs before 2026-12-22 used 1000 / every update = 1:2), adversary trained on V_safe's rollout
 # states, one policy per rollout, data-policy rollouts through the filter (adv / sticky), margin-structured V_safe
 # (V_safe = l - softplus(net)). Extra flags are appended and override, e.g.
 #   --adv-v-param margin            margin-structured V_adv too
-#   --pis-every 2 --conc-adv-updates 2000   adversary at 2x the pi_safe update rate
+#   --pis-every 1 --conc-adv-updates 1000   the old 1:2 rate (adversary at half pi_safe's update rate)
 #   --margin-init-bias 0            start the margin correction at c ~ 0.69
 #   --v-param free                  the earlier unconstrained V_safe
 #   --greedy-safe 1 --greedy-adv 1  critic-only actors: pi_safe = argmax, adversary = argmin over 21 turn rates
@@ -42,5 +43,6 @@ exec env DUBINS_DEV=${DUBINS_DEV:-cuda} OMP_NUM_THREADS=${OMP_NUM_THREADS:-1} "$
   --train-filter 0 --cbf-reward 0 --eval-safe 1 --safety-states replay --v-bound 1 --sticky 1 --offline-eps 0 \
   --goal-band=-0.6,0 --no-nominal 1 --offline-filter none --offline-steps 20000 --offline-updates 0 --tau 0.02 \
   --concurrent 1 --conc-iters 50 --conc-safety-updates 2000 --conc-collect 2000 --conc-evals 10 --h-task 1 \
+  --pis-every 2 --conc-adv-updates 2000 \
   --adv-states rollout --rollout-mix traj --test-policies "$T" --bust-collects 20 --v-param margin \
   $M "$@"
