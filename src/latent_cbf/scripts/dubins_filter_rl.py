@@ -49,6 +49,30 @@ class TaskActor(nn.Module):
         return D.WMAX * torch.tanh(self.n(tfeat(s, g))).squeeze(-1)
 
 
+class StochAdv(nn.Module):
+    """--stoch-adv (2026-12-22): stochastic adversary, tanh-squashed Gaussian over the turn rate. forward samples an action;
+    sample_logp also returns its log-probability (for the policy gradient)."""
+    def __init__(self):
+        super().__init__(); self.n = D.mlp(6, 2)
+    def dist(self, s, g):
+        o = self.n(tfeat(s, g)); return o[..., 0], o[..., 1].clamp(-5.0, 1.0)
+    def sample_logp(self, s, g, noise=None):
+        mu, ls = self.dist(s, g); u = mu + ls.exp() * (torch.randn_like(mu) if noise is None else noise)
+        logp = (-0.5 * ((u - mu) / ls.exp()) ** 2 - ls - 0.5 * math.log(2 * math.pi)
+                - torch.log(D.WMAX * (1 - torch.tanh(u) ** 2) + 1e-6))
+        return D.WMAX * torch.tanh(u), logp
+    def forward(self, s, g, noise=None):
+        with torch.no_grad(): return self.sample_logp(s, g, noise)[0]
+
+
+def pink_noise(n, T, device):
+    """--adv-pink (2026-12-22): n unit-variance pink (1/f power) sequences of length T (Eberhard et al., ICLR 2023)."""
+    f = torch.fft.rfft(torch.randn(n, T, device=device))
+    fr = torch.fft.rfftfreq(T, device=device); sc = torch.zeros_like(fr); sc[1:] = fr[1:] ** -0.5
+    x = torch.fft.irfft(f * sc, n=T)
+    return (x - x.mean(1, keepdim=True)) / x.std(1, keepdim=True).clamp(min=1e-6)
+
+
 class TaskCritic(nn.Module):
     def __init__(self):
         super().__init__(); self.n = D.mlp(6)
@@ -127,10 +151,10 @@ def fx(s, a):
 def mirror_starts(s, gen=None):
     """BOTH_SIDES: mirror a random half of left-half starts to the right half (x -> -x, heading -> pi - heading), so
     episodes cross the obstacles in both directions and both sides of a narrow passage get visited. -> s, goal x"""
-    gx = torch.full((len(s),), 1.3, device=s.device)
+    gx = torch.full((len(s),), D.GOAL_X, device=s.device)
     if BOTH_SIDES:
         m = torch.rand(len(s), device=s.device, generator=gen) < 0.5
-        s = s.clone(); s[m, 0] = -s[m, 0]; s[m, 2] = D.wrap(math.pi - s[m, 2]); gx[m] = -1.3
+        s = s.clone(); s[m, 0] = -s[m, 0]; s[m, 2] = D.wrap(math.pi - s[m, 2]); gx[m] = -D.GOAL_X
     return s, gx
 
 
@@ -140,7 +164,7 @@ def reset(n, Vstar, gen=None):
     out, outg = [], []
     while sum(len(o) for o in out) < n:
         u = torch.rand(4 * n, 3, device=dev, generator=gen)
-        s = torch.stack([-D.BX + D.BX * u[:, 0], (2 * u[:, 1] - 1) * D.B, (2 * u[:, 2] - 1) * math.pi / (1 if ALL_HEADINGS else 3)], -1)
+        s = torch.stack([D.START_X[0] + (D.START_X[1] - D.START_X[0]) * u[:, 0], (2 * u[:, 1] - 1) * D.B, (2 * u[:, 2] - 1) * math.pi / (1 if ALL_HEADINGS else 3)], -1)
         s, gx = mirror_starts(s, gen)
         ok = D.interp(Vstar, s) > 0.05 if START_V is None else D.interp(START_V, s) > 0.03
         out.append(s[ok]); outg.append(gx[ok])
@@ -151,9 +175,9 @@ def reset(n, Vstar, gen=None):
 
 def reset_goals(n, X=None):
     """Goals for sampled states X: on the right, or (BOTH_SIDES) on the side opposite X."""
-    gx = torch.full((n,), 1.3, device=dev)
+    gx = torch.full((n,), D.GOAL_X, device=dev)
     if BOTH_SIDES and X is not None:
-        gx = torch.where(X[:, 0] < 0, 1.3, -1.3)
+        gx = torch.where(X[:, 0] < 0, D.GOAL_X, -D.GOAL_X)
     return torch.stack([gx, GOAL_Y[0] + (GOAL_Y[1] - GOAL_Y[0]) * torch.rand(n, device=dev)], -1)
 
 
@@ -349,16 +373,26 @@ def main(a):
             for p, q in zip(tgt.parameters(), src.parameters()): p.lerp_(q, tau)
 
     # -------------------------------------------------------------------------------- real collection
-    env_s, env_g = reset(a.n_env, Vstar); env_t = torch.zeros(a.n_env, device=dev)
+    env_s, env_g = reset(a.n_env, Vstar); env_t = torch.zeros(a.n_env, device=dev); env_pf = torch.full((a.n_env,), -1.0, device=dev)
     stats = dict(steps=0, fails=0, goals=0, episodes=0)
 
     sticky_act = (2 * torch.rand(a.n_env, device=dev) - 1) * D.WMAX
 
     NOM_DP = {"on": False}  # the nominal is a diffusion policy (stochastic itself: no exploration noise)
 
+    def post_fail(fail, pf):
+        """--post-fail-steps K (2026-12-22): after a crash keep recording while the state is still failed, up to K steps
+        (labelled failure states in the ordinary replay buffer); the crash counts once. pf: steps left (-1: not in a
+        post-crash segment). -> (episode ends now, new crash, updated pf)."""
+        in_pf = pf >= 0; new_fail = fail & ~in_pf
+        if a.post_fail_steps <= 0: return new_fail, new_fail, pf
+        pf = torch.where(in_pf, pf - 1, pf)
+        pf = torch.where(new_fail, torch.full_like(pf, float(a.post_fail_steps)), pf)
+        return in_pf & ((pf < 0) | ~fail), new_fail, pf
+
     @torch.no_grad()
     def collect(n_steps, random=False):
-        nonlocal env_s, env_g, env_t, sticky_act
+        nonlocal env_s, env_g, env_t, sticky_act, env_pf
         for _ in range(n_steps):
             if random and a.sticky:  # exploratory data: hold a random turn rate, resample with prob 0.05 per step
                 new = torch.rand(a.n_env, device=dev) < 0.05
@@ -373,41 +407,57 @@ def main(a):
             s2 = D.f(env_s, act)  # the real environment
             _, fail, reach = step_outcome(env_s, s2, env_g)
             rb.add(env_s, env_g, act, s2)
+            term, fail, env_pf = post_fail(fail, env_pf); reach = reach & (env_pf < 0)
             env_t += 1
             if a.goal_continue:  # reaching the goal does not end the episode: new goal on the other side, keep driving
-                done = fail | (env_t >= a.ep_len)
+                done = term | (env_t >= a.ep_len)
                 rg = reach & ~done
                 if rg.any():
                     env_g = env_g.clone(); env_g[rg, 0] = -env_g[rg, 0]
                     env_g[rg, 1] = GOAL_Y[0] + (GOAL_Y[1] - GOAL_Y[0]) * torch.rand(int(rg.sum()), device=dev)
             else:
-                done = fail | reach | (env_t >= a.ep_len)
+                done = term | reach | (env_t >= a.ep_len)
             stats["steps"] += a.n_env; stats["fails"] += int(fail.sum()); stats["goals"] += int(reach.sum())
             stats["episodes"] += int(done.sum())
             if done.any():
                 ns, ng = reset(int(done.sum()), Vstar)
-                s2 = s2.clone(); s2[done] = ns; env_g = env_g.clone(); env_g[done] = ng; env_t[done] = 0
+                s2 = s2.clone(); s2[done] = ns; env_g = env_g.clone(); env_g[done] = ng; env_t[done] = 0; env_pf[done] = -1
             env_s = s2
 
     # -------------------------------------------------------------------------------- safety update
     ROLL = {"pol": None}  # --no-nominal: the non-pi_safe half of V's rollouts (None: sticky random; else the adversary)
+    A_ROLL = {}
+    FLAG = {"want": 0, "got": 0}  # --flag-frac: flagged starts wanted / found since the last evaluation
 
     def safety_update():
         if a.safety_states == "uniform":  # upper-bound coverage: states uniform over the arena
             X = D.sample_states(a.batch); G = reset_goals(a.batch, X)
             return safety_step(X, G)
         X, G = rollout_states()
+        if a.uniform_frac > 0:  # 2026-12-22: a fixed share of V_safe's training states uniform over the arena (coverage)
+            k = int(round(len(X) * a.uniform_frac)); Xu = D.sample_states(k)
+            X = torch.cat([Xu, X[k:]]); G = torch.cat([reset_goals(k, Xu), G[k:]])
         return safety_step(X, G)
 
     def rollout_states():
         """V's training states: h_safe-step rollouts from sampled data states, actions mixed (see below). -> X, G"""
         s0, g0 = sample_states_mix(a.batch // a.h_safe)
+        if a.flag_frac > 0 and "Va" in A_ROLL:  # --flag-frac (2026-12-23): a share of starts where V_adv expects to win
+            kf = int(round(len(s0) * a.flag_frac)); FLAG["want"] += kf
+            if kf > 0:
+                cs, cg = sample_states_mix(kf * a.flag_oversample)   # oversampled replay candidates, scored by the CURRENT critics
+                with torch.no_grad():
+                    fl = (Vs(cs) >= 0) & (A_ROLL["Va"](cs, G_ADV.expand(len(cs), -1)) < 0)
+                idx = fl.nonzero().squeeze(1)[:kf]; nf = len(idx); FLAG["got"] += nf
+                if nf > 0: s0 = torch.cat([cs[idx], s0[nf:]]); g0 = torch.cat([cg[idx], g0[nf:]])
         xs, x, gg = [], s0, g0
         r_hold = (2 * torch.rand(len(s0), device=dev) - 1) * D.WMAX  # with --sticky: one random turn rate per rollout
         u_traj = torch.rand(len(s0), device=dev)  # --rollout-mix traj: one policy per rollout (LatentCBF's 50/50 trajectories)
+        mixs = (torch.rand(len(s0), device=dev) < a.mix_sticky) if (a.mix_sticky > 0 and ROLL["pol"] is not None) else None
+        pinkr = pink_noise(len(s0), a.h_safe, dev) if ROLL.get("pink") else None   # --adv-pink: one sequence per rollout
         if ROLL.get("new_batch") is not None: ROLL["new_batch"](len(s0))  # --adv-pop: pick a population member per rollout
         with torch.no_grad():  # short rollouts from real states under mixed actions (task / safe / random)
-            for _ in range(a.h_safe):
+            for ti in range(a.h_safe):
                 xs.append(x)
                 u = u_traj if a.rollout_mix == "traj" else torch.rand(len(x), device=dev)
                 q = (1 - a.pi_safe_frac) / 2  # pi_safe share, rest task / random
@@ -419,7 +469,11 @@ def main(a):
                     mp = u < 0.5; mo = ~mp; act = torch.empty_like(rnd)
                     if mp.any(): act[mp] = pis(x[mp])
                     if mo.any():
-                        xo = x[mo]; other = rnd[mo] if ROLL["pol"] is None else ROLL["pol"](xo, gg[mo])
+                        xo = x[mo]
+                        if ROLL["pol"] is None: other = rnd[mo]
+                        elif pinkr is not None: other = A_ROLL["pa"](xo, G_ADV.expand(len(xo), -1), pinkr[mo, ti])
+                        else: other = ROLL["pol"](xo, gg[mo])
+                        if mixs is not None: other = torch.where(mixs[mo], rnd[mo], other)  # --mix-sticky: sticky rollouts
                         if a.filter_rollouts: other = cbf_filter(Vf, pif, xo, other, a.alpha)[0]
                         act[mo] = other
                 elif a.no_nominal:  # 2026-12-19: 50/50 pi_safe / data policy (sticky random, or the current adversary)
@@ -430,7 +484,7 @@ def main(a):
                 else:
                     act = torch.where(u < a.pi_safe_frac, pis(x), torch.where(u < a.pi_safe_frac + q, pit(x, gg), rnd))
                 x = fx(x, (act + 0.2 * torch.randn_like(act)).clamp(-D.WMAX, D.WMAX))
-                x = torch.where((D.margin(x) < -0.3)[:, None], s0, x)  # don't drift far into failure
+                x = torch.where((D.margin(x) < -a.rollout_reset_depth)[:, None], s0, x)  # don't drift far into failure
             X = torch.cat(xs); G = g0.repeat(a.h_safe, 1)
         return X, G
 
@@ -786,7 +840,7 @@ def main(a):
     # dynamics and the filter, like the task actor). Rounds: attack (collect real adversary episodes through the filter +
     # adversary updates) -> patch (safety updates on nominal + near-miss + all adversary data) -> evaluate.
     # --adv-policy sticky: control arm, same amount of data from the sticky random policy through the filter (no learning).
-    G_ADV = torch.tensor([1.3, 0.0], device=dev)
+    G_ADV = torch.tensor([D.GOAL_X, 0.0], device=dev)
 
     class GreedyAdv(nn.Module):
         """--greedy-adv (2026-12-21): the adversary proposes argmin over the 21 turn rates of V_adv at the FILTERED next state
@@ -811,13 +865,22 @@ def main(a):
             if bonus > 0: v = v - bonus * torch.where(D.margin(x2) < 0, torch.zeros_like(va), (Vf(x2) - va).clamp(min=0))
         return v.view(K, n).t()
 
+    def auto_alpha(A, LP, W):
+        """--adv-ent-target (2026-12-22): SAC-style temperature, J = E[-alpha (log pi + target)] (raise alpha if entropy < target)."""
+        la_ = -(A["log_alpha"] * ((LP.detach() + a.adv_ent_target) * W).sum() / W.sum())
+        A["opt_alpha"].zero_grad(); la_.backward(); A["opt_alpha"].step()
+
     def new_adversary(bonus=0.0):
         """bonus: --adv-bonus for the TRAINING adversary only (data policy); fresh test adversaries get none (pure attack)."""
         Va = (MarginTaskCritic() if a.adv_v_param == "margin" else TaskCritic()).to(dev)
         Va_t = copy.deepcopy(Va).requires_grad_(False)
-        pa = GreedyAdv(Va, bonus) if a.greedy_adv else TaskActor().to(dev)
-        return dict(pa=pa, Va=Va, Va_t=Va_t, opt_a=None if a.greedy_adv else torch.optim.Adam(pa.parameters(), lr=a.adv_lr),
-                    opt_v=torch.optim.Adam(Va.parameters(), lr=3e-4), bonus=bonus)
+        pa = GreedyAdv(Va, bonus) if a.greedy_adv else StochAdv().to(dev) if a.stoch_adv else TaskActor().to(dev)
+        A_ = dict(pa=pa, Va=Va, Va_t=Va_t, opt_a=None if a.greedy_adv else torch.optim.Adam(pa.parameters(), lr=a.adv_lr),
+                  opt_v=torch.optim.Adam(Va.parameters(), lr=3e-4), bonus=bonus)
+        if a.stoch_adv and a.adv_ent_target is not None:
+            A_["log_alpha"] = torch.tensor(math.log(a.adv_ent), device=dev, requires_grad=True)
+            A_["opt_alpha"] = torch.optim.Adam([A_["log_alpha"]], lr=3e-4)
+        return A_
 
     def adv_pol(pa):
         return lambda s, g: pa(s, G_ADV.expand(len(s), -1))
@@ -831,6 +894,51 @@ def main(a):
         else:
             s = rb.sample(a.batch)[0]
         g = G_ADV.expand(len(s), -1)
+        if a.stoch_adv and a.h_task > 1:  # 2026-12-22: multi-step policy gradient, H-step lambda-returns (HJ backup, V_adv)
+            beta = A["log_alpha"].exp().detach() if "log_alpha" in A else a.adv_ent
+            xs, lps, ells, vnext, failn = [], [], [], [], []
+            x = s
+            for _ in range(a.h_task):
+                act, lp = pa.sample_logp(x, g)
+                with torch.no_grad():
+                    x2 = fx(x, cbf_filter(Vf, pif, x, act.detach(), a.alpha)[0]); f2 = D.margin(x2) < 0
+                    xs.append(x); ells.append(D.lmap(x)); failn.append(f2)
+                    vnext.append(torch.where(f2, D.lmap(x2), Va_t(x2, g)))
+                lps.append(lp); x = torch.where(f2[:, None], x, x2)        # a crash ends the episode (absorbing)
+            with torch.no_grad():
+                Rs = [None] * a.h_task; R = None; alive = torch.ones(len(s), device=dev); w = []
+                for t in range(a.h_task): w.append(alive.clone()); alive = alive * (~failn[t]).float()
+                for t in reversed(range(a.h_task)):
+                    boot = vnext[t] if (t == a.h_task - 1) else torch.where(failn[t], vnext[t], (1 - a.lam) * vnext[t] + a.lam * R)
+                    R = (1 - a.gamma) * ells[t] + a.gamma * torch.minimum(ells[t], boot); Rs[t] = R
+                W = torch.stack(w); RS = torch.stack(Rs); X = torch.stack(xs)          # [H, N]
+                base = Va(X.reshape(-1, 3), g.repeat(a.h_task, 1)).view(a.h_task, -1)
+            LP = torch.stack(lps)
+            la = (W * LP * (RS - base)).sum() / W.sum() + beta * (W * LP).sum() / W.sum()
+            A["opt_a"].zero_grad(); la.backward(); A["opt_a"].step()
+            if "log_alpha" in A: auto_alpha(A, LP, W)
+            v = Va(X.reshape(-1, 3), g.repeat(a.h_task, 1)).view(a.h_task, -1)
+            lc = (W * (v - RS) ** 2).sum() / W.sum(); A["opt_v"].zero_grad(); lc.backward(); A["opt_v"].step()
+            polyak(Va_t, Va, a.tau)
+            return la.item(), lc.item()
+        if a.stoch_adv:  # 2026-12-22: policy gradient, K sampled proposals per state through the filter (no gradient through it)
+            beta = A["log_alpha"].exp().detach() if "log_alpha" in A else a.adv_ent
+            l0 = D.lmap(s); Rk, lpk = [], []
+            for _ in range(a.adv_k):
+                act, lp = pa.sample_logp(s, g)
+                with torch.no_grad():
+                    x2 = fx(s, cbf_filter(Vf, pif, s, act.detach(), a.alpha)[0])
+                    v2 = torch.where(D.margin(x2) < 0, D.lmap(x2), Va_t(x2, g))   # a failed next state is absorbing
+                    Rk.append((1 - a.gamma) * l0 + a.gamma * torch.minimum(l0, v2))
+                lpk.append(lp)
+            R, LP = torch.stack(Rk), torch.stack(lpk)                              # [K, N]
+            base = R.mean(0, keepdim=True) if a.adv_k > 1 else Va(s, g).detach()[None]
+            la = (LP * (R - base)).mean() + beta * LP.mean()                       # minimize the value; + entropy bonus
+            A["opt_a"].zero_grad(); la.backward(); A["opt_a"].step()
+            if "log_alpha" in A: auto_alpha(A, LP, torch.ones_like(LP))
+            lc = ((Va(s, g) - R.mean(0)) ** 2).mean(); A["opt_v"].zero_grad(); lc.backward(); A["opt_v"].step()
+            polyak(Va_t, Va, a.tau)
+            return la.item(), lc.item()
         if a.greedy_adv:  # critic only: target = one-step game backup with the min over proposals (target critic)
             with torch.no_grad():
                 l0 = D.lmap(s); B = adv_next_values(Va_t, s).min(1).values
@@ -888,6 +996,7 @@ def main(a):
         s, t, gl = adv_env["s"], adv_env["t"], adv_env["g"]; eps = fails = 0
         if crash_rb is not None and "h" not in adv_env: adv_env["h"] = s[:, None].repeat(1, a.crash_k, 1)
         hist = adv_env.get("h")
+        pf = adv_env.get("pf", torch.full((len(s),), -1.0, device=dev))  # --post-fail-steps: steps left after a crash (-1: none)
         for _ in range(n_steps):
             REGION["steps"] += len(s); REGION["right"] += int((s[:, 0] > 0).sum())
             REGION["right_top"] += int(((s[:, 0] > 0) & (s[:, 1] > 0)).sum()); REGION["right_bot"] += int(((s[:, 0] > 0) & (s[:, 1] < 0)).sum())
@@ -898,18 +1007,23 @@ def main(a):
             (buf if buf is not None else adv_rb).add(s, gl, ex, s2)  # the episode's goal (used by a nominal in safety_update)
             if hist is not None:  # --crash-frac: keep each env's last crash_k states; on a real crash, store this episode's part
                 hist = torch.cat([hist[:, 1:], s[:, None]], 1)
-                if fail.any():
-                    L = (t[fail] + 1).clamp(max=a.crash_k)
+                nf_ = fail & (pf < 0)
+                if nf_.any():
+                    L = (t[nf_] + 1).clamp(max=a.crash_k)
                     msk = torch.arange(a.crash_k, device=dev)[None] >= (a.crash_k - L)[:, None]
-                    Xc = hist[fail][msk]; Gc = gl[fail][:, None].expand(-1, a.crash_k, -1)[msk]
+                    Xc = hist[nf_][msk]; Gc = gl[nf_][:, None].expand(-1, a.crash_k, -1)[msk]
                     crash_rb.add(Xc, Gc, torch.zeros(len(Xc), device=dev), Xc)
             if not GOAL_ENDS["on"]: reach = torch.zeros_like(reach)  # adversary / sticky: episodes end only at failure / timeout
-            t = t + 1; done = fail | reach | (t >= a.ep_len); eps += int(done.sum()); fails += int(fail.sum())
+            term, new_fail, pf = post_fail(fail, pf)
+            reach = reach & (pf < 0)
+            t = t + 1; done = term | reach | (t >= a.ep_len); eps += int(done.sum()); fails += int(new_fail.sum())
             if done.any():
                 ns, ng = reset(int(done.sum()), Vstar); s2 = s2.clone(); s2[done] = ns; gl = gl.clone(); gl[done] = ng
-                t = torch.where(done, torch.zeros_like(t), t)
+                t = torch.where(done, torch.zeros_like(t), t); pf = torch.where(done, torch.full_like(pf, -1.0), pf)
+                if "mix" in adv_env:  # --mix-sticky: redraw each new episode's data policy
+                    adv_env["mix"] = torch.where(done, torch.rand(len(done), device=dev) < a.mix_sticky, adv_env["mix"])
             s = s2
-        adv_env["s"], adv_env["t"], adv_env["g"] = s, t, gl
+        adv_env["s"], adv_env["t"], adv_env["g"] = s, t, gl; adv_env["pf"] = pf
         if hist is not None: adv_env["h"] = hist
         return eps, fails
 
@@ -1003,9 +1117,24 @@ def main(a):
                 outt[name] = eval_policy(load_policy(parts[0], mirror), s0, g0, True)
             return outt
         A = new_adversary(a.adv_bonus) if a.adv_policy == "learned" else None
+        A_ROLL.clear(); A_ROLL.update(A or {})  # rollouts' handle on the adversary (pink-noise path)
         ROLL["pol"] = (lambda x, g=None: A["pa"](x, G_ADV.expand(len(x), -1))) if A is not None else None
         ROLL["det"] = A is not None and a.adv_pop == 0  # deterministic single adversary: rollouts compute it only where used
         pol = (lambda s, g: A["pa"](s, G_ADV.expand(len(s), -1))) if A is not None else STICKY
+        if A is not None and a.stoch_adv and a.adv_pink:  # --adv-pink: temporally correlated noise per environment
+            def pol(s, g):
+                if "pink" not in adv_env or adv_env["pink_i"] >= adv_env["pink"].shape[1]:
+                    adv_env["pink"] = pink_noise(len(s), 4096, dev); adv_env["pink_i"] = 0
+                n_ = adv_env["pink"][:, adv_env["pink_i"]]; adv_env["pink_i"] += 1
+                return A["pa"](s, G_ADV.expand(len(s), -1), n_)
+            ROLL["pink"] = True
+        MIX = A is not None and a.mix_sticky > 0
+        if MIX:  # --mix-sticky p (2026-12-22): a share p of the data-policy episodes is sticky random driving, the rest adversary
+            def pol(s, g):
+                if "mix" not in adv_env: adv_env["mix"] = torch.rand(len(s), device=dev) < a.mix_sticky
+                adv = A["pa"](s, G_ADV.expand(len(s), -1))
+                if not a.stoch_adv: adv = (adv + a.expl * torch.randn(len(s), device=dev)).clamp(-D.WMAX, D.WMAX)
+                return torch.where(adv_env["mix"], STICKY(s, g), adv)
         POP = []  # --adv-pop K (2026-12-20): frozen snapshots of past adversaries; V's rollouts + collection use the population
         if A is not None and a.adv_pop > 0:
             asg = {"k": None}
@@ -1050,7 +1179,9 @@ def main(a):
                       pis=pis.state_dict(), pis_t=pis_t.state_dict(), opt_ps=None if opt_ps is None else opt_ps.state_dict(),
                       A=None if A is None else dict(pa=A["pa"].state_dict(), Va=A["Va"].state_dict(), Va_t=A["Va_t"].state_dict(),
                                                     opt_a=None if A["opt_a"] is None else A["opt_a"].state_dict(),
-                                                    opt_v=A["opt_v"].state_dict()),
+                                                    opt_v=A["opt_v"].state_dict(),
+                                                    log_alpha=A["log_alpha"].detach().cpu() if "log_alpha" in A else None,
+                                                    opt_alpha=A["opt_alpha"].state_dict() if "opt_alpha" in A else None),
                       POP=[p_.state_dict() for p_ in POP],
                       rb=dict(n=rb.n, i=rb.i, s=rb.s[:rb.n].cpu(), g=rb.g[:rb.n].cpu(), a=rb.a[:rb.n].cpu(), s2=rb.s2[:rb.n].cpu()),
                       adv_env=cpu(adv_env), sticky=cpu(STICKY.st), pis_cnt=PIS_CNT["n"],
@@ -1069,6 +1200,9 @@ def main(a):
                 A["pa"].load_state_dict(st["A"]["pa"]); A["Va"].load_state_dict(st["A"]["Va"]); A["Va_t"].load_state_dict(st["A"]["Va_t"])
                 if A["opt_a"] is not None: A["opt_a"].load_state_dict(st["A"]["opt_a"])
                 A["opt_v"].load_state_dict(st["A"]["opt_v"])
+                if "log_alpha" in A and st["A"].get("log_alpha") is not None:
+                    with torch.no_grad(): A["log_alpha"].copy_(st["A"]["log_alpha"])
+                    A["opt_alpha"].load_state_dict(st["A"]["opt_alpha"])
                 for sd in st["POP"]:
                     p_ = copy.deepcopy(A["pa"]).requires_grad_(False); p_.load_state_dict(sd); POP.append(p_)
             Vf.load_state_dict(Vs.state_dict()); pif.load_state_dict(pis.state_dict())
@@ -1091,7 +1225,7 @@ def main(a):
                 j = int(torch.randint(0, len(POP) + 1, (1,)))
                 pol = (lambda s, g: A["pa"](s, G_ADV.expand(len(s), -1))) if j == 0 else (lambda s, g, n=POP[j - 1]: n(s, G_ADV.expand(len(s), -1)))
             e, f_ = collect_adv(max(1, a.conc_collect // a.n_env), pol,
-                                noise=A is not None or (a.adv_policy == "nominal" and noise_nom), buf=rb)
+                                noise=(A is not None and not MIX and not a.stoch_adv) or (a.adv_policy == "nominal" and noise_nom), buf=rb)
             if A is not None:
                 for _ in range(a.conc_adv_updates): adv_update(A)
             for _ in range(a.conc_safety_updates): lv = safety_update()
@@ -1103,6 +1237,10 @@ def main(a):
                 succ = eval_policy(adv_pol(A["pa"]), s_adv, g_adv, True)["fail"] if A is not None else None
                 rec = dict(iter=it, safety_updates=it * a.conc_safety_updates, real_steps=rb.n, train_fail_per_ep=f_ / max(1, e),
                            crash_states=None if crash_rb is None else crash_rb.n,
+                           adv_alpha=A["log_alpha"].exp().item() if (A is not None and "log_alpha" in A) else None,
+                           flag_fill=(FLAG["got"] / FLAG["want"]) if FLAG["want"] else None,
+                           failed_share_replay=(D.margin(rb.s[:rb.n]) < 0).float().mean().item(),
+                           failed_share_train=(D.margin(rollout_states()[0]) < 0).float().mean().item(),
                            real_step_share=reg, adv_success=succ, loss_v=lv, tests=run_tests(), grid=grid_metrics(),
                            vgap=vgap() if A is not None else None, sec=time.time() - t0)
                 log.append(rec); gr = rec["grid"]
@@ -1119,6 +1257,7 @@ def main(a):
                 torch.save(dict(Vs=Vs.state_dict(), pis=pis.state_dict(), pa=A["pa"].state_dict() if A is not None else None,
                                 Va=A["Va"].state_dict() if A is not None else None, iter=it), out / f"{tag}_it{it:03d}.pt")
                 res["concurrent"] = log; json.dump(res, open(out / f"{tag}_offline.json", "w"), indent=1)
+                FLAG["want"] = FLAG["got"] = 0
             save_resume(it)
         torch.save(dict(Vs=Vs.state_dict(), pis=pis.state_dict(), nominal="concurrent:" + a.adv_policy), out / f"{tag}_filter.pt")
         if a.bust_collects:  # fresh adversary vs the final (frozen) filter
@@ -1286,6 +1425,27 @@ if __name__ == "__main__":
                     "--crash-k states before real crashes in online collection (through the filter) (2026-12-22)")
     ap.add_argument("--crash-k", type=int, default=20)
     ap.add_argument("--crash-cap", type=int, default=20000, help="crash-state buffer size (keeps the most recent)")
+    ap.add_argument("--uniform-frac", type=float, default=0.0, help="share of V_safe's training states drawn uniformly over "
+                    "the arena (rest: replay starts + rollouts); --safety-states uniform = all (2026-12-22)")
+    ap.add_argument("--post-fail-steps", type=int, default=0, help="after a crash keep recording while still failed, up to "
+                    "K steps (failure states enter the replay buffer); 0 = reset at the crash (2026-12-22)")
+    ap.add_argument("--rollout-reset-depth", type=float, default=0.3, help="V_safe's training rollouts restart when this "
+                    "deep into failure (margin < -depth); large = never (2026-12-22)")
+    ap.add_argument("--mix-sticky", type=float, default=0.0, help="adversary arm: share of data-policy episodes and training "
+                    "rollouts driven by sticky random driving instead of the adversary (2026-12-22)")
+    ap.add_argument("--stoch-adv", type=int, default=0, help="stochastic adversary (squashed Gaussian) trained by policy "
+                    "gradient through the filter's outcomes, no gradient through the filter (2026-12-22)")
+    ap.add_argument("--adv-k", type=int, default=1, help="--stoch-adv: sampled proposals per state (K=1: baseline V_adv(x); "
+                    "K>1: mean over the K samples)")
+    ap.add_argument("--adv-ent", type=float, default=0.01, help="--stoch-adv: entropy bonus weight")
+    ap.add_argument("--adv-pink", type=int, default=0, help="--stoch-adv: pink (1/f) instead of white sampling noise in "
+                    "collection and V_safe's rollouts (updates keep white sampling) (2026-12-22)")
+    ap.add_argument("--adv-ent-target", type=float, default=None, help="--stoch-adv: auto-tune the entropy weight (start "
+                    "--adv-ent) toward this target entropy, SAC-style; e.g. -0.3 = SAC's -dim(A) + log(WMAX) (2026-12-22)")
+    ap.add_argument("--flag-frac", type=float, default=0.0, help="share of V_safe's rollout starts taken from replay states "
+                    "the CURRENT critics flag (V_safe >= 0 and V_adv < 0); needs a trained adversary (--adv-policy learned; "
+                    "with --mix-sticky 1 it only learns, sticky data) (2026-12-23)")
+    ap.add_argument("--flag-oversample", type=int, default=4, help="--flag-frac: candidates scored per wanted flagged start")
     ap.add_argument("--resume", type=int, default=0, help="--concurrent: continue from <tag>_resume.pt if it exists (saved "
                     "after every iteration: networks, targets, optimizers, replay, envs, RNG) (2026-12-21)")
     ap.add_argument("--greedy-safe", type=int, default=0, help="1: pi_safe = argmax over 21 turn rates of V_safe's score "
@@ -1298,8 +1458,9 @@ if __name__ == "__main__":
                     "the correction's last layer; -4 -> c ~ 0.02 (start at the margin), 0 -> c ~ 0.69 (2026-12-21)")
     ap.add_argument("--adv-v-param", choices=["free", "margin"], default="free", help="adversary critic: free MLP, or "
                     "margin: V_adv = l~ - softplus(net) (also used by the fresh adversary of --bust-collects) (2026-12-20)")
-    ap.add_argument("--net", choices=["silu", "paper"], default="silu", help="network architecture of V, pi_safe, task actor/"
-                    "critic and adversary: silu = 3 x 256 SiLU; paper = LatentCBF Table 7, 3 x 512 LayerNorm + ReLU (2026-12-20)")
+    ap.add_argument("--net", choices=["silu", "paper", "silu_big"], default="silu", help="network architecture of V, pi_safe, task actor/"
+                    "critic and adversary: silu = 3 x 256 SiLU; paper = LatentCBF Table 7, 3 x 512 LayerNorm + ReLU (2026-12-20); "
+                    "silu_big = 4 x 512 SiLU (2026-12-22)")
     ap.add_argument("--v-param", choices=["free", "margin"], default="free", help="margin: V = l~ - softplus(net) "
                     "(V <= margin by construction; overrides --v-bound) (2026-12-20)")
     ap.add_argument("--cap-v", type=int, default=0, help="1: deployed filter uses min(V, l~) (post-hoc cap; tests-only "
