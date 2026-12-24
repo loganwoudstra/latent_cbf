@@ -877,13 +877,35 @@ def main(a):
         la_ = -(A["log_alpha"] * ((LP.detach() + a.adv_ent_target) * W).sum() / W.sum())
         A["opt_alpha"].zero_grad(); la_.backward(); A["opt_alpha"].step()
 
-    def new_adversary(bonus=0.0):
-        """bonus: --adv-bonus for the TRAINING adversary only (data policy); fresh test adversaries get none (pure attack)."""
-        Va = (MarginTaskCritic() if a.adv_v_param == "margin" else TaskCritic()).to(dev)
+    # 2026-12-24 novelty b(s): mean distance to the nov_k nearest of nov_ref replay states (k-NN density, as APT /
+    # Kozachenko-Leonenko), features (x, y, cos th, sin th); the reference set is re-sampled every iteration.
+    NOV = {"ref": None}
+
+    def nov_feat(x):
+        return torch.stack([x[..., 0], x[..., 1], torch.cos(x[..., 2]), torch.sin(x[..., 2])], -1)
+
+    def nov_refresh():
+        if rb.n > 0: NOV["ref"] = nov_feat(rb.s[torch.randint(0, rb.n, (a.nov_ref,), device=dev)])
+
+    def novelty(x):
+        """b(x) >= 0, large far from the data; differentiable in x (safe at zero distance)."""
+        if NOV["ref"] is None: nov_refresh()
+        R_ = NOV["ref"]; q = nov_feat(x.reshape(-1, 3)); out = []
+        for i in range(0, len(q), 16384):
+            qi = q[i:i + 16384]
+            d2 = (qi ** 2).sum(-1, keepdim=True) + (R_ ** 2).sum(-1)[None] - 2 * qi @ R_.T
+            out.append(torch.sqrt(d2.clamp(min=0) + 1e-8).topk(a.nov_k, -1, largest=False).values.mean(-1))
+        return torch.cat(out).view(x.shape[:-1])
+
+    def new_adversary(bonus=0.0, kind="attack", optimism=0.0):
+        """bonus: --adv-bonus for the TRAINING adversary only (data policy); fresh test adversaries get none (pure attack).
+        kind 'novelty' (--explore-novelty): the learned data policy maximizes discounted novelty instead (plain critic).
+        optimism (--adv-optimism, training adversary only): the HJ backup uses l(x) - optimism * b(x)."""
+        Va = (MarginTaskCritic() if (a.adv_v_param == "margin" and kind == "attack") else TaskCritic()).to(dev)
         Va_t = copy.deepcopy(Va).requires_grad_(False)
         pa = GreedyAdv(Va, bonus) if a.greedy_adv else StochAdv().to(dev) if a.stoch_adv else TaskActor().to(dev)
         A_ = dict(pa=pa, Va=Va, Va_t=Va_t, opt_a=None if a.greedy_adv else torch.optim.Adam(pa.parameters(), lr=a.adv_lr),
-                  opt_v=torch.optim.Adam(Va.parameters(), lr=3e-4), bonus=bonus)
+                  opt_v=torch.optim.Adam(Va.parameters(), lr=3e-4), bonus=bonus, kind=kind, optimism=optimism)
         if a.stoch_adv and a.adv_ent_target is not None:
             A_["log_alpha"] = torch.tensor(math.log(a.adv_ent), device=dev, requires_grad=True)
             A_["opt_alpha"] = torch.optim.Adam([A_["log_alpha"]], lr=3e-4)
@@ -963,10 +985,14 @@ def main(a):
             if A.get("bonus", 0.0) > 0:  # --adv-bonus (2026-12-22): reach states the filter thinks safe but V_adv expects to win
                 bon.append(alive * (~fail).float() * (Vf(s2) - Va_t(s2, g)).clamp(min=0))
             r = -a.adv_shape * m2.clamp(-0.5, 1.5) + a.adv_fail_bonus * fail.float()
-            sts.append(s.detach()); vals.append(Va_t(s, g)); rew.append(r * alive); ells.append(D.lmap(s))
+            if A.get("kind") == "novelty": r = novelty(s2)  # --explore-novelty: novelty of the state reached (crash ends it)
+            l_s = D.lmap(s)
+            if A.get("optimism", 0.0) > 0: l_s = l_s - A["optimism"] * novelty(s)  # --adv-optimism: unexplored looks closer to failure
+            sts.append(s.detach()); vals.append(Va_t(s, g)); rew.append(r * alive); ells.append(l_s)
             c = alive * (~fail).float(); cont.append(c); alive = c; s = s2
         v_last = Va_t(s, g); R, Rs = v_last, []
-        if a.adv_reward == "hj":
+        HJ = a.adv_reward == "hj" and A.get("kind") != "novelty"
+        if HJ:
             # the filter's own game, minimizing player: the adversary's value is V's discounted HJ outcome
             # (1-g) l(x) + g min(l(x), V(x')), lambda-blended, and the adversary MINIMIZES it (no bonus, no shaping weight).
             # A failed next state is absorbing: its value is its own l (< 0).
@@ -983,7 +1009,7 @@ def main(a):
                 R = rew[t] + a.gamma * cont[t] * ((1 - a.lam) * nxt + a.lam * R); Rs.append(R)
         Rs = torch.stack(Rs[::-1])
         w = torch.cumprod(torch.cat([torch.ones(1, len(s), device=dev)] + ([torch.stack(cont[:-1])] if len(cont) > 1 else [])), 0).detach()
-        la = (w * Rs).mean() if a.adv_reward == "hj" else -(w * Rs).mean()  # hj: minimize the outcome
+        la = (w * Rs).mean() if HJ else -(w * Rs).mean()  # hj: minimize the outcome
         if bon: la = la - A["bonus"] * (w * torch.stack(bon)).mean()  # actor objective only; the critic target Rs has no bonus
         A["opt_a"].zero_grad(); la.backward(); A["opt_a"].step()
         v = Va(torch.stack(sts).reshape(-1, 3), g.repeat(a.h_task, 1)).view(a.h_task, -1)
@@ -1123,7 +1149,8 @@ def main(a):
                 s0, g0 = D.eval_starts(300, viab, ra, g2, BANDS[band])
                 outt[name] = eval_policy(load_policy(parts[0], mirror), s0, g0, True)
             return outt
-        A = new_adversary(a.adv_bonus) if a.adv_policy == "learned" else None
+        A = (new_adversary(a.adv_bonus, "novelty" if a.explore_novelty else "attack", a.adv_optimism)
+             if a.adv_policy == "learned" else None)
         A_ROLL.clear(); A_ROLL.update(A or {})  # rollouts' handle on the adversary (pink-noise path)
         ROLL["pol"] = (lambda x, g=None: A["pa"](x, G_ADV.expand(len(x), -1))) if A is not None else None
         ROLL["det"] = A is not None and a.adv_pop == 0  # deterministic single adversary: rollouts compute it only where used
@@ -1155,6 +1182,8 @@ def main(a):
                         if m.any(): out = torch.where(m, net(x, gx), out)
                 return out
             ROLL["pol"] = pop_pol; ROLL["new_batch"] = new_batch
+        if a.rollout_pol == "sticky":  # --rollout-pol sticky (2026-12-24): the learned data policy collects only; V's rollouts
+            ROLL["pol"] = None; ROLL.pop("pink", None); ROLL.pop("new_batch", None)   # stay 50/50 pi_safe / sticky
         if a.adv_policy == "nominal":  # online LatentCBF: the fixed nominal is the data policy (2026-12-19)
             NOM = load_policy(a.conc_nominal, False); GOAL_ENDS["on"] = True
             ROLL["pol"] = lambda x, g: NOM(x, g); pol = lambda s, g: NOM(s, g)
@@ -1229,6 +1258,7 @@ def main(a):
         for it in range(start, a.conc_iters + 1):
             for k_ in REGION: REGION[k_] = 0
             FLAG["it"] = it
+            nov_refresh()  # --explore-novelty / --adv-optimism: novelty against the current replay
             if A is not None and a.adv_pop > 0:  # this iteration's real episodes: a random population member
                 j = int(torch.randint(0, len(POP) + 1, (1,)))
                 pol = (lambda s, g: A["pa"](s, G_ADV.expand(len(s), -1))) if j == 0 else (lambda s, g, n=POP[j - 1]: n(s, G_ADV.expand(len(s), -1)))
@@ -1251,7 +1281,10 @@ def main(a):
                            failed_share_replay=(D.margin(rb.s[:rb.n]) < 0).float().mean().item(),
                            failed_share_train=(D.margin(rollout_states()[0]) < 0).float().mean().item(),
                            real_step_share=reg, adv_success=succ, loss_v=lv, tests=run_tests(), grid=grid_metrics(),
-                           vgap=vgap() if A is not None else None, sec=time.time() - t0)
+                           vgap=vgap() if (A is not None and A.get("kind") == "attack") else None,
+                           replay_x_frac={f"{xt:g}": (rb.s[:rb.n, 0] > xt).float().mean().item() for xt in (-D.BX / 2, 0.0, D.BX / 2)},
+                           replay_novelty=novelty(rb.s[torch.randint(0, rb.n, (4096,), device=dev)]).mean().item(),
+                           sec=time.time() - t0)
                 log.append(rec); gr = rec["grid"]
                 ts_ = " ".join(f"{k}:{v['fail']:.2f}/{v['goal']:.2f}" for k, v in rec["tests"].items())
                 print(f"[conc] it {it} upd {rec['safety_updates']} data {rb.n} | train fail/ep {rec['train_fail_per_ep']:.3f} | "
@@ -1454,6 +1487,15 @@ if __name__ == "__main__":
     ap.add_argument("--flag-frac", type=float, default=0.0, help="share of V_safe's rollout starts taken from replay states "
                     "the CURRENT critics flag (V_safe >= 0 and V_adv < 0); needs a trained adversary (--adv-policy learned; "
                     "with --mix-sticky 1 it only learns, sticky data) (2026-12-23)")
+    ap.add_argument("--adv-optimism", type=float, default=0.0, help="optimistic adversary (2026-12-24): its HJ backup uses "
+                    "l(x) - beta * b(x), b = k-NN novelty vs replay, so unexplored states look closer to failure (training "
+                    "adversary only; the fresh test adversary is a pure attacker)")
+    ap.add_argument("--explore-novelty", type=int, default=0, help="1: the learned data policy maximizes discounted novelty "
+                    "b(x') (plain critic, no attack); control for --adv-optimism (2026-12-24)")
+    ap.add_argument("--nov-k", type=int, default=10, help="novelty: mean distance to the k nearest reference states")
+    ap.add_argument("--nov-ref", type=int, default=4096, help="novelty: replay states re-sampled each iteration as reference")
+    ap.add_argument("--rollout-pol", choices=["data", "sticky"], default="data", help="non-pi_safe half of V's rollouts: the "
+                    "data policy (default; the learned adversary if any) or sticky random driving (2026-12-24)")
     ap.add_argument("--flag-fade", default="", help="--flag-frac fade-out 'a,b' as fractions of --conc-iters: full share "
                     "until a, linear to 0 at b (e.g. 0.5,0.8); empty = constant share (2026-12-24)")
     ap.add_argument("--flag-oversample", type=int, default=4, help="--flag-frac: candidates scored per wanted flagged start")
