@@ -427,7 +427,14 @@ def main(a):
     # -------------------------------------------------------------------------------- safety update
     ROLL = {"pol": None}  # --no-nominal: the non-pi_safe half of V's rollouts (None: sticky random; else the adversary)
     A_ROLL = {}
-    FLAG = {"want": 0, "got": 0}  # --flag-frac: flagged starts wanted / found since the last evaluation
+    FLAG = {"want": 0, "got": 0, "it": 0}  # --flag-frac: flagged starts wanted / found since the last evaluation; current iteration
+
+    def flag_share():
+        """--flag-frac, faded by --flag-fade a,b (2026-12-24): full share until a*conc_iters, linear to 0 at b*conc_iters."""
+        if not a.flag_fade: return a.flag_frac
+        fa, fb = (float(v) for v in a.flag_fade.split(","))
+        t = FLAG["it"] / max(1, a.conc_iters)
+        return a.flag_frac * min(1.0, max(0.0, (fb - t) / max(1e-9, fb - fa)))
 
     def safety_update():
         if a.safety_states == "uniform":  # upper-bound coverage: states uniform over the arena
@@ -443,7 +450,7 @@ def main(a):
         """V's training states: h_safe-step rollouts from sampled data states, actions mixed (see below). -> X, G"""
         s0, g0 = sample_states_mix(a.batch // a.h_safe)
         if a.flag_frac > 0 and "Va" in A_ROLL:  # --flag-frac (2026-12-23): a share of starts where V_adv expects to win
-            kf = int(round(len(s0) * a.flag_frac)); FLAG["want"] += kf
+            kf = int(round(len(s0) * flag_share())); FLAG["want"] += kf
             if kf > 0:
                 cs, cg = sample_states_mix(kf * a.flag_oversample)   # oversampled replay candidates, scored by the CURRENT critics
                 with torch.no_grad():
@@ -1221,6 +1228,7 @@ def main(a):
             print(f"[{tag}] resumed after iteration {st['it']} (replay {rb.n}, {st['sec']:.0f}s so far)", flush=True)
         for it in range(start, a.conc_iters + 1):
             for k_ in REGION: REGION[k_] = 0
+            FLAG["it"] = it
             if A is not None and a.adv_pop > 0:  # this iteration's real episodes: a random population member
                 j = int(torch.randint(0, len(POP) + 1, (1,)))
                 pol = (lambda s, g: A["pa"](s, G_ADV.expand(len(s), -1))) if j == 0 else (lambda s, g, n=POP[j - 1]: n(s, G_ADV.expand(len(s), -1)))
@@ -1239,6 +1247,7 @@ def main(a):
                            crash_states=None if crash_rb is None else crash_rb.n,
                            adv_alpha=A["log_alpha"].exp().item() if (A is not None and "log_alpha" in A) else None,
                            flag_fill=(FLAG["got"] / FLAG["want"]) if FLAG["want"] else None,
+                           flag_share=flag_share() if a.flag_frac > 0 else None,
                            failed_share_replay=(D.margin(rb.s[:rb.n]) < 0).float().mean().item(),
                            failed_share_train=(D.margin(rollout_states()[0]) < 0).float().mean().item(),
                            real_step_share=reg, adv_success=succ, loss_v=lv, tests=run_tests(), grid=grid_metrics(),
@@ -1445,6 +1454,8 @@ if __name__ == "__main__":
     ap.add_argument("--flag-frac", type=float, default=0.0, help="share of V_safe's rollout starts taken from replay states "
                     "the CURRENT critics flag (V_safe >= 0 and V_adv < 0); needs a trained adversary (--adv-policy learned; "
                     "with --mix-sticky 1 it only learns, sticky data) (2026-12-23)")
+    ap.add_argument("--flag-fade", default="", help="--flag-frac fade-out 'a,b' as fractions of --conc-iters: full share "
+                    "until a, linear to 0 at b (e.g. 0.5,0.8); empty = constant share (2026-12-24)")
     ap.add_argument("--flag-oversample", type=int, default=4, help="--flag-frac: candidates scored per wanted flagged start")
     ap.add_argument("--resume", type=int, default=0, help="--concurrent: continue from <tag>_resume.pt if it exists (saved "
                     "after every iteration: networks, targets, optimizers, replay, envs, RNG) (2026-12-21)")
