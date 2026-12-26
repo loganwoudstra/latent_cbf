@@ -979,6 +979,16 @@ def main(a):
             cs, cg = cands(rest * a.reset_oversample)
             if len(cs): take(cs, cg, torch.multinomial(novelty(cs).clamp(min=1e-6) ** a.rarity_alpha, rest, replacement=True), "rarity")
         if S_: POOL["s"], POOL["g"], POOL["src"] = torch.cat(S_), torch.cat(G_), src
+        if S_ and (a.reset_perturb_th > 0 or a.reset_perturb_pos > 0):
+            # --reset-perturb-* (2026-12-26): perturbed resets: the pool state's heading shifted by U(-th, th) (pi: any heading)
+            # and its position jittered by N(0, pos); kept only if still alive, else the unperturbed state. Physically valid
+            # states that no recorded trajectory passed through (e.g. facing backward past a gate).
+            x = POOL["s"].clone(); n_ = len(x)
+            th = x[:, 2] + (2 * torch.rand(n_, device=dev) - 1) * a.reset_perturb_th
+            x[:, 2] = torch.atan2(torch.sin(th), torch.cos(th))
+            x[:, 0] = (x[:, 0] + a.reset_perturb_pos * torch.randn(n_, device=dev)).clamp(-D.BX, D.BX)
+            x[:, 1] = (x[:, 1] + a.reset_perturb_pos * torch.randn(n_, device=dev)).clamp(-D.B, D.B)
+            ok = D.margin(x) > 0; POOL["s"] = torch.where(ok[:, None], x, POOL["s"]); POOL["src"]["perturbed"] = int(ok.sum())
 
     def new_adversary(bonus=0.0, kind="attack", optimism=0.0):
         """bonus: --adv-bonus for the TRAINING adversary only (data policy); fresh test adversaries get none (pure attack).
@@ -1608,6 +1618,9 @@ if __name__ == "__main__":
                     "uniform (alive replay states, no weighting) / k-NN rarity / V_safe-V_adv sign disagreement / failure traces (last --crash-k states before real crashes, "
                     "V_safe >= 0) / half traces + half V_safe-ensemble sign uncertainty; shortfall filled by rarity")
     ap.add_argument("--reset-frac", type=float, default=0.5)
+    ap.add_argument("--reset-perturb-th", type=float, default=0.0, help="perturbed resets: add U(-th, th) to each pool "
+                    "state's heading (3.1416 = uniform heading); applies to any --reset-pool")
+    ap.add_argument("--reset-perturb-pos", type=float, default=0.0, help="perturbed resets: N(0, pos) position jitter")
     ap.add_argument("--reset-oversample", type=int, default=8)
     ap.add_argument("--pool-size", type=int, default=4096)
     ap.add_argument("--trace-cap", type=int, default=50000)
