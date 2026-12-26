@@ -319,7 +319,9 @@ def main(a):
     rb = Replay(a.replay)
     adv_rb = Replay(a.adv_replay) if (a.adv_rounds or a.bust_collects) else None  # adversary / control data (2026-12-19)
     off = None
-    crash_rb = Replay(a.crash_cap) if a.crash_frac > 0 else None  # --crash-frac (2026-12-22): states shortly before real crashes
+    crash_rb = Replay(a.crash_cap) if a.crash_frac > 0 else None
+    # --reset-pool trace / trace_ens (2026-12-26): the last --crash-k real states before each observed crash (reset candidates)
+    trace_rb = Replay(a.trace_cap) if a.reset_pool in ("trace", "trace_ens") else None  # --crash-frac (2026-12-22): states shortly before real crashes
     if a.offline_eps:
         Xo, Go, Ao, X2o = near_miss_data(a.offline_eps, Vstar); off = Replay(len(Xo)); off.add(Xo, Go, Ao, X2o)
         vo = D.interp(Vstar, Xo)
@@ -427,6 +429,31 @@ def main(a):
     # -------------------------------------------------------------------------------- safety update
     ROLL = {"pol": None}  # --no-nominal: the non-pi_safe half of V's rollouts (None: sticky random; else the adversary)
     A_ROLL = {}
+    # --reset-pool (2026-12-26): real episodes restart, with prob --reset-frac, from a pool of replay states refreshed every
+    # iteration (scored by: rarity / critic disagreement / failure traces / failure traces + V_safe-ensemble sign uncertainty)
+    POOL = {"s": None, "g": None, "src": {}}
+    RST = {"pool": 0, "start": 0, "deep": 0}  # resets since the last evaluation: from the pool / start band; pool resets past x = 0
+    ENS = {"nets": None, "opt": None}
+    if a.reset_pool == "trace_ens":  # K small margin-parameterized V heads regressing V_safe's own backup targets (bootstrap halves)
+        ENS["nets"] = [nn.Sequential(nn.Linear(4, a.ens_hidden), nn.SiLU(), nn.Linear(a.ens_hidden, a.ens_hidden), nn.SiLU(),
+                                     nn.Linear(a.ens_hidden, 1)).to(dev) for _ in range(a.ens_k)]
+        ENS["opt"] = torch.optim.Adam([q for m_ in ENS["nets"] for q in m_.parameters()], lr=3e-4)
+
+    def ens_pred(x):
+        f_ = torch.stack([x[:, 0], x[:, 1], torch.cos(x[:, 2]), torch.sin(x[:, 2])], 1)
+        return torch.stack([D.lmap(x) - torch.nn.functional.softplus(m_(f_)[:, 0]) for m_ in ENS["nets"]])  # [K, n]
+
+    def ens_step(X, y):
+        P_ = ens_pred(X); msk = (torch.rand_like(P_) < 0.5).float()
+        l_ = (((P_ - y[None]) ** 2) * msk).sum() / msk.sum().clamp(min=1)
+        ENS["opt"].zero_grad(); l_.backward(); ENS["opt"].step()
+
+    @torch.no_grad()
+    def ens_weight(x):
+        """high where the heads straddle 0 (sign of V_safe uncertain): exp(-|mean| / std)."""
+        P_ = ens_pred(x); return torch.exp(-P_.mean(0).abs() / (P_.std(0) + 1e-4))
+
+    RAR = {"n": 0, "deep": 0, "failed": 0}  # --rarity-frac: rarity-picked starts since the last evaluation (past x = BX/2; failed)
     FLAG = {"want": 0, "got": 0, "it": 0}  # --flag-frac: flagged starts wanted / found since the last evaluation; current iteration
 
     def flag_share():
@@ -446,6 +473,21 @@ def main(a):
             X = torch.cat([Xu, X[k:]]); G = torch.cat([reset_goals(k, Xu), G[k:]])
         return safety_step(X, G)
 
+    @torch.no_grad()
+    def train_state_mix():
+        """2026-12-25 analysis (uses V*): composition of V's actual training states, as safety_update draws them (rollouts, plus
+        --uniform-frac states). doomed_band: alive but V* in (-0.3, 0] (where false-safe errors live); near: |V*| < 0.1 alive."""
+        X = []
+        for _ in range(4):
+            Xr = rollout_states()[0]
+            if a.uniform_frac > 0:
+                k = int(round(len(Xr) * a.uniform_frac)); Xr = torch.cat([D.sample_states(k), Xr[k:]])
+            X.append(Xr)
+        X = torch.cat(X); v = D.interp(Vstar, X); alive = D.margin(X) > 0
+        return dict(crashed=(~alive).float().mean().item(), doomed_band=(alive & (v <= 0) & (v > -0.3)).float().mean().item(),
+                    near=(alive & (v.abs() < 0.1)).float().mean().item(), past_mid=(X[:, 0] > 0).float().mean().item(),
+                    doomed_band_past_mid=(alive & (v <= 0) & (v > -0.3) & (X[:, 0] > 0)).float().mean().item())
+
     def rollout_states():
         """V's training states: h_safe-step rollouts from sampled data states, actions mixed (see below). -> X, G"""
         s0, g0 = sample_states_mix(a.batch // a.h_safe)
@@ -457,6 +499,17 @@ def main(a):
                     fl = (Vs(cs) >= 0) & (A_ROLL["Va"](cs, G_ADV.expand(len(cs), -1)) < 0)
                 idx = fl.nonzero().squeeze(1)[:kf]; nf = len(idx); FLAG["got"] += nf
                 if nf > 0: s0 = torch.cat([cs[idx], s0[nf:]]); g0 = torch.cat([cg[idx], g0[nf:]])
+        if a.rarity_frac > 0:  # --rarity-frac (2026-12-25): a share of starts drawn from replay with p ~ b(x)^alpha (k-NN novelty),
+            kr = int(round(len(s0) * a.rarity_frac))      # spreading V's training over the explored region (data-driven 'uniform')
+            if kr > 0:
+                cs, cg = sample_states_mix(kr * a.rarity_oversample)
+                with torch.no_grad():
+                    w = novelty(cs).clamp(min=1e-6) ** a.rarity_alpha
+                    if a.rarity_margin_floor is not None: w = w * (D.margin(cs) >= a.rarity_margin_floor).float()
+                    if w.sum() <= 0: w = torch.ones_like(w)
+                    idx = torch.multinomial(w, kr, replacement=True)
+                RAR["n"] += kr; RAR["deep"] += int((cs[idx, 0] > D.BX / 2).sum()); RAR["failed"] += int((D.margin(cs[idx]) < 0).sum())
+                s0 = torch.cat([cs[idx], s0[kr:]]); g0 = torch.cat([cg[idx], g0[kr:]])
         xs, x, gg = [], s0, g0
         r_hold = (2 * torch.rand(len(s0), device=dev) - 1) * D.WMAX  # with --sticky: one random turn rate per rollout
         u_traj = torch.rand(len(s0), device=dev)  # --rollout-mix traj: one policy per rollout (LatentCBF's 50/50 trajectories)
@@ -501,6 +554,7 @@ def main(a):
         with torch.no_grad():
             Ac = torch.cat([A21[None].expand(len(X), -1), pis_t(X)[:, None]] + ([] if a.no_nominal else [pit(X, G)[:, None]]), 1)
             y = score(Vs_t, X, Ac).max(1).values
+        if ENS["nets"] is not None: ens_step(X, y)
         lv = ((Vs(X) - y) ** 2).mean()
         opt_v.zero_grad(); lv.backward(); opt_v.step()
         PIS_CNT["n"] += 1
@@ -897,6 +951,35 @@ def main(a):
             out.append(torch.sqrt(d2.clamp(min=0) + 1e-8).topk(a.nov_k, -1, largest=False).values.mean(-1))
         return torch.cat(out).view(x.shape[:-1])
 
+    @torch.no_grad()
+    def pool_refresh():
+        """--reset-pool: rebuild the reset pool (--pool-size alive replay states) with the current critics."""
+        P = a.pool_size; S_, G_ = [], []; src = {}
+        def cands(k, buf=None):
+            cs, cg = (buf or rb).sample(k); ok = D.margin(cs) > 0; return cs[ok], cg[ok]
+        def take(cs, cg, idx, name):
+            S_.append(cs[idx]); G_.append(cg[idx]); src[name] = src.get(name, 0) + len(idx)
+        if a.reset_pool == "uniform":  # baseline: alive replay states, no weighting (separates 'resetting at all' from 'rare')
+            cs, cg = cands(2 * P)
+            if len(cs): take(cs, cg, torch.randint(0, len(cs), (P,), device=dev), "uniform")
+        if a.reset_pool == "disagree" and "Va" in A_ROLL:  # V_safe calls it safe, V_adv expects the adversary to win
+            cs, cg = cands(P * a.reset_oversample)
+            fl = (Vs(cs) >= 0) & (A_ROLL["Va"](cs, G_ADV.expand(len(cs), -1)) < 0)
+            take(cs, cg, fl.nonzero().squeeze(1)[:P], "disagree")
+        if trace_rb is not None and trace_rb.n > 0:  # states shortly before real crashes that V_safe still calls safe
+            kt = P if a.reset_pool == "trace" else P // 2
+            cs, cg = cands(kt * a.reset_oversample, trace_rb)
+            ok = (Vs(cs) >= 0).nonzero().squeeze(1)
+            if len(ok): take(cs, cg, ok[torch.randint(0, len(ok), (kt,), device=dev)] if len(ok) < kt else ok[:kt], "trace")
+        if a.reset_pool == "trace_ens":  # half the pool: where the V_safe heads disagree on the sign
+            ke = P // 2; cs, cg = cands(ke * a.reset_oversample)
+            if len(cs): take(cs, cg, torch.multinomial(ens_weight(cs).clamp(min=1e-8), ke, replacement=True), "ens")
+        rest = P - sum(src.values())
+        if rest > 0:  # fallback / 'rarity' pool: p ~ b(x)^alpha (k-NN novelty)
+            cs, cg = cands(rest * a.reset_oversample)
+            if len(cs): take(cs, cg, torch.multinomial(novelty(cs).clamp(min=1e-6) ** a.rarity_alpha, rest, replacement=True), "rarity")
+        if S_: POOL["s"], POOL["g"], POOL["src"] = torch.cat(S_), torch.cat(G_), src
+
     def new_adversary(bonus=0.0, kind="attack", optimism=0.0):
         """bonus: --adv-bonus for the TRAINING adversary only (data policy); fresh test adversaries get none (pure attack).
         kind 'novelty' (--explore-novelty): the learned data policy maximizes discounted novelty instead (plain critic).
@@ -1022,12 +1105,12 @@ def main(a):
     REGION = dict(steps=0, right=0, right_top=0, right_bot=0)  # real adversary/control steps past the gap (x > 0), per round
 
     @torch.no_grad()
-    def collect_adv(n_steps, pol, noise, buf=None):
+    def collect_adv(n_steps, pol, noise, buf=None, pool=False):
         """Real episodes of pol through the current filter into adv_rb. -> (episodes, failures)."""
         if "s" not in adv_env:
             adv_env["s"], adv_env["g"] = reset(a.n_env, Vstar); adv_env["t"] = torch.zeros(a.n_env, device=dev)
         s, t, gl = adv_env["s"], adv_env["t"], adv_env["g"]; eps = fails = 0
-        if crash_rb is not None and "h" not in adv_env: adv_env["h"] = s[:, None].repeat(1, a.crash_k, 1)
+        if (crash_rb is not None or trace_rb is not None) and "h" not in adv_env: adv_env["h"] = s[:, None].repeat(1, a.crash_k, 1)
         hist = adv_env.get("h")
         pf = adv_env.get("pf", torch.full((len(s),), -1.0, device=dev))  # --post-fail-steps: steps left after a crash (-1: none)
         for _ in range(n_steps):
@@ -1045,13 +1128,21 @@ def main(a):
                     L = (t[nf_] + 1).clamp(max=a.crash_k)
                     msk = torch.arange(a.crash_k, device=dev)[None] >= (a.crash_k - L)[:, None]
                     Xc = hist[nf_][msk]; Gc = gl[nf_][:, None].expand(-1, a.crash_k, -1)[msk]
-                    crash_rb.add(Xc, Gc, torch.zeros(len(Xc), device=dev), Xc)
+                    if crash_rb is not None: crash_rb.add(Xc, Gc, torch.zeros(len(Xc), device=dev), Xc)
+                    if trace_rb is not None: trace_rb.add(Xc, Gc, torch.zeros(len(Xc), device=dev), Xc)
             if not GOAL_ENDS["on"]: reach = torch.zeros_like(reach)  # adversary / sticky: episodes end only at failure / timeout
             term, new_fail, pf = post_fail(fail, pf)
             reach = reach & (pf < 0)
             t = t + 1; done = term | reach | (t >= a.ep_len); eps += int(done.sum()); fails += int(new_fail.sum())
             if done.any():
-                ns, ng = reset(int(done.sum()), Vstar); s2 = s2.clone(); s2[done] = ns; gl = gl.clone(); gl[done] = ng
+                ns, ng = reset(int(done.sum()), Vstar)
+                if pool and POOL["s"] is not None:  # --reset-pool: a share of new episodes start from the pool
+                    pm = torch.rand(len(ns), device=dev) < a.reset_frac; npm = int(pm.sum())
+                    if npm:
+                        j = torch.randint(0, len(POOL["s"]), (npm,), device=dev); ns[pm] = POOL["s"][j]; ng[pm] = POOL["g"][j]
+                        RST["deep"] += int((POOL["s"][j, 0] > 0).sum())
+                    RST["pool"] += npm; RST["start"] += len(ns) - npm
+                s2 = s2.clone(); s2[done] = ns; gl = gl.clone(); gl[done] = ng
                 t = torch.where(done, torch.zeros_like(t), t); pf = torch.where(done, torch.full_like(pf, -1.0), pf)
                 if "mix" in adv_env:  # --mix-sticky: redraw each new episode's data policy
                     adv_env["mix"] = torch.where(done, torch.rand(len(done), device=dev) < a.mix_sticky, adv_env["mix"])
@@ -1223,6 +1314,9 @@ def main(a):
                       adv_env=cpu(adv_env), sticky=cpu(STICKY.st), pis_cnt=PIS_CNT["n"],
                       crash_rb=None if crash_rb is None else dict(n=crash_rb.n, i=crash_rb.i, s=crash_rb.s[:crash_rb.n].cpu(),
                                                                    g=crash_rb.g[:crash_rb.n].cpu()),
+                      trace_rb=None if trace_rb is None else dict(n=trace_rb.n, i=trace_rb.i, s=trace_rb.s[:trace_rb.n].cpu(),
+                                                                   g=trace_rb.g[:trace_rb.n].cpu()),
+                      ens=None if ENS["nets"] is None else dict(nets=[m_.state_dict() for m_ in ENS["nets"]], opt=ENS["opt"].state_dict()),
                       rng=torch.get_rng_state(), cuda_rng=torch.cuda.get_rng_state() if cuda else None)
             tmp = RES.with_name(RES.name + ".tmp"); torch.save(st, tmp); tmp.replace(RES)
         start = 1
@@ -1251,6 +1345,12 @@ def main(a):
             if crash_rb is not None and st.get("crash_rb") is not None:
                 c_ = st["crash_rb"]; crash_rb.s[:c_["n"]] = c_["s"].to(dev); crash_rb.g[:c_["n"]] = c_["g"].to(dev)
                 crash_rb.n, crash_rb.i = c_["n"], c_["i"]
+            if trace_rb is not None and st.get("trace_rb") is not None:
+                c_ = st["trace_rb"]; trace_rb.s[:c_["n"]] = c_["s"].to(dev); trace_rb.g[:c_["n"]] = c_["g"].to(dev)
+                trace_rb.n, trace_rb.i = c_["n"], c_["i"]
+            if ENS["nets"] is not None and st.get("ens") is not None:
+                for m_, sd in zip(ENS["nets"], st["ens"]["nets"]): m_.load_state_dict(sd)
+                ENS["opt"].load_state_dict(st["ens"]["opt"])
             torch.set_rng_state(st["rng"])
             if cuda and st["cuda_rng"] is not None: torch.cuda.set_rng_state(st["cuda_rng"])
             start = st["it"] + 1
@@ -1259,11 +1359,13 @@ def main(a):
             for k_ in REGION: REGION[k_] = 0
             FLAG["it"] = it
             nov_refresh()  # --explore-novelty / --adv-optimism: novelty against the current replay
+            if a.reset_pool != "none": pool_refresh()
             if A is not None and a.adv_pop > 0:  # this iteration's real episodes: a random population member
                 j = int(torch.randint(0, len(POP) + 1, (1,)))
                 pol = (lambda s, g: A["pa"](s, G_ADV.expand(len(s), -1))) if j == 0 else (lambda s, g, n=POP[j - 1]: n(s, G_ADV.expand(len(s), -1)))
             e, f_ = collect_adv(max(1, a.conc_collect // a.n_env), pol,
-                                noise=(A is not None and not MIX and not a.stoch_adv) or (a.adv_policy == "nominal" and noise_nom), buf=rb)
+                                noise=(A is not None and not MIX and not a.stoch_adv) or (a.adv_policy == "nominal" and noise_nom), buf=rb,
+                                pool=a.reset_pool != "none")
             if A is not None:
                 for _ in range(a.conc_adv_updates): adv_update(A)
             for _ in range(a.conc_safety_updates): lv = safety_update()
@@ -1278,14 +1380,24 @@ def main(a):
                            adv_alpha=A["log_alpha"].exp().item() if (A is not None and "log_alpha" in A) else None,
                            flag_fill=(FLAG["got"] / FLAG["want"]) if FLAG["want"] else None,
                            flag_share=flag_share() if a.flag_frac > 0 else None,
+                           rarity_picks=dict(deep=RAR["deep"] / RAR["n"], failed=RAR["failed"] / RAR["n"]) if RAR["n"] else None,
                            failed_share_replay=(D.margin(rb.s[:rb.n]) < 0).float().mean().item(),
                            failed_share_train=(D.margin(rollout_states()[0]) < 0).float().mean().item(),
                            real_step_share=reg, adv_success=succ, loss_v=lv, tests=run_tests(), grid=grid_metrics(),
                            vgap=vgap() if (A is not None and A.get("kind") == "attack") else None,
                            replay_x_frac={f"{xt:g}": (rb.s[:rb.n, 0] > xt).float().mean().item() for xt in (-D.BX / 2, 0.0, D.BX / 2)},
+                           train_states=train_state_mix(),
+                           reset_pool=None if POOL["s"] is None else dict(
+                               src={k_: v_ / len(POOL["s"]) for k_, v_ in POOL["src"].items()},
+                               past_mid=(POOL["s"][:, 0] > 0).float().mean().item(),
+                               doomed=(D.interp(Vstar, POOL["s"]) <= 0).float().mean().item(),  # analysis (V*)
+                               resets_from_pool=RST["pool"] / max(1, RST["pool"] + RST["start"]),
+                               pool_resets_past_mid=RST["deep"] / max(1, RST["pool"])),
+                           trace_states=None if trace_rb is None else trace_rb.n,
                            replay_novelty=novelty(rb.s[torch.randint(0, rb.n, (4096,), device=dev)]).mean().item(),
                            sec=time.time() - t0)
                 log.append(rec); gr = rec["grid"]
+                for k_ in RST: RST[k_] = 0
                 ts_ = " ".join(f"{k}:{v['fail']:.2f}/{v['goal']:.2f}" for k, v in rec["tests"].items())
                 print(f"[conc] it {it} upd {rec['safety_updates']} data {rb.n} | train fail/ep {rec['train_fail_per_ep']:.3f} | "
                       f"x>0 {reg['right']:.3f} | adversary success {'-' if succ is None else f'{succ:.3f}'} | grid false-unsafe "
@@ -1299,7 +1411,7 @@ def main(a):
                 torch.save(dict(Vs=Vs.state_dict(), pis=pis.state_dict(), pa=A["pa"].state_dict() if A is not None else None,
                                 Va=A["Va"].state_dict() if A is not None else None, iter=it), out / f"{tag}_it{it:03d}.pt")
                 res["concurrent"] = log; json.dump(res, open(out / f"{tag}_offline.json", "w"), indent=1)
-                FLAG["want"] = FLAG["got"] = 0
+                FLAG["want"] = FLAG["got"] = 0; RAR["n"] = RAR["deep"] = RAR["failed"] = 0
             save_resume(it)
         torch.save(dict(Vs=Vs.state_dict(), pis=pis.state_dict(), nominal="concurrent:" + a.adv_policy), out / f"{tag}_filter.pt")
         if a.bust_collects:  # fresh adversary vs the final (frozen) filter
@@ -1487,6 +1599,22 @@ if __name__ == "__main__":
     ap.add_argument("--flag-frac", type=float, default=0.0, help="share of V_safe's rollout starts taken from replay states "
                     "the CURRENT critics flag (V_safe >= 0 and V_adv < 0); needs a trained adversary (--adv-policy learned; "
                     "with --mix-sticky 1 it only learns, sticky data) (2026-12-23)")
+    ap.add_argument("--rarity-frac", type=float, default=0.0, help="share of V's rollout starts drawn from replay with "
+                    "probability ~ novelty^alpha (2026-12-25): training spread over the explored region")
+    ap.add_argument("--rarity-oversample", type=int, default=8, help="--rarity-frac: replay candidates per rarity-picked start")
+    ap.add_argument("--rarity-alpha", type=float, default=1.0, help="--rarity-frac: weight exponent (higher: more frontier)")
+    ap.add_argument("--reset-pool", default="none", choices=["none", "uniform", "rarity", "disagree", "trace", "trace_ens"],
+                    help="2026-12-26: real episodes restart (prob --reset-frac) from a pool of alive replay states, scored by "
+                    "uniform (alive replay states, no weighting) / k-NN rarity / V_safe-V_adv sign disagreement / failure traces (last --crash-k states before real crashes, "
+                    "V_safe >= 0) / half traces + half V_safe-ensemble sign uncertainty; shortfall filled by rarity")
+    ap.add_argument("--reset-frac", type=float, default=0.5)
+    ap.add_argument("--reset-oversample", type=int, default=8)
+    ap.add_argument("--pool-size", type=int, default=4096)
+    ap.add_argument("--trace-cap", type=int, default=50000)
+    ap.add_argument("--ens-k", type=int, default=5)
+    ap.add_argument("--ens-hidden", type=int, default=256)
+    ap.add_argument("--rarity-margin-floor", type=float, default=None, help="--rarity-frac: only states with margin >= this "
+                    "(e.g. 0: skip recorded post-crash states); default none")
     ap.add_argument("--adv-optimism", type=float, default=0.0, help="optimistic adversary (2026-12-24): its HJ backup uses "
                     "l(x) - beta * b(x), b = k-NN novelty vs replay, so unexplored states look closer to failure (training "
                     "adversary only; the fresh test adversary is a pure attacker)")
