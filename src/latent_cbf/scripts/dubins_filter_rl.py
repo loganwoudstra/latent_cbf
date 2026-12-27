@@ -1123,6 +1123,7 @@ def main(a):
         if (crash_rb is not None or trace_rb is not None) and "h" not in adv_env: adv_env["h"] = s[:, None].repeat(1, a.crash_k, 1)
         hist = adv_env.get("h")
         pf = adv_env.get("pf", torch.full((len(s),), -1.0, device=dev))  # --post-fail-steps: steps left after a crash (-1: none)
+        fp = adv_env.get("fp", torch.zeros(len(s), dtype=torch.bool, device=dev))  # episode started from the reset pool
         for _ in range(n_steps):
             REGION["steps"] += len(s); REGION["right"] += int((s[:, 0] > 0).sum())
             REGION["right_top"] += int(((s[:, 0] > 0) & (s[:, 1] > 0)).sum()); REGION["right_bot"] += int(((s[:, 0] > 0) & (s[:, 1] < 0)).sum())
@@ -1144,20 +1145,22 @@ def main(a):
             term, new_fail, pf = post_fail(fail, pf)
             reach = reach & (pf < 0)
             t = t + 1; done = term | reach | (t >= a.ep_len); eps += int(done.sum()); fails += int(new_fail.sum())
+            if a.pool_ep_len > 0: done = done | (fp & (t >= a.pool_ep_len))  # --pool-ep-len: short episodes after pool resets
             if done.any():
-                ns, ng = reset(int(done.sum()), Vstar)
+                ns, ng = reset(int(done.sum()), Vstar); fp = fp.clone(); fp[done] = False
                 if pool and POOL["s"] is not None:  # --reset-pool: a share of new episodes start from the pool
                     pm = torch.rand(len(ns), device=dev) < a.reset_frac; npm = int(pm.sum())
                     if npm:
                         j = torch.randint(0, len(POOL["s"]), (npm,), device=dev); ns[pm] = POOL["s"][j]; ng[pm] = POOL["g"][j]
                         RST["deep"] += int((POOL["s"][j, 0] > 0).sum())
                     RST["pool"] += npm; RST["start"] += len(ns) - npm
+                    fp[done] = pm
                 s2 = s2.clone(); s2[done] = ns; gl = gl.clone(); gl[done] = ng
                 t = torch.where(done, torch.zeros_like(t), t); pf = torch.where(done, torch.full_like(pf, -1.0), pf)
                 if "mix" in adv_env:  # --mix-sticky: redraw each new episode's data policy
                     adv_env["mix"] = torch.where(done, torch.rand(len(done), device=dev) < a.mix_sticky, adv_env["mix"])
             s = s2
-        adv_env["s"], adv_env["t"], adv_env["g"] = s, t, gl; adv_env["pf"] = pf
+        adv_env["s"], adv_env["t"], adv_env["g"] = s, t, gl; adv_env["pf"] = pf; adv_env["fp"] = fp
         if hist is not None: adv_env["h"] = hist
         return eps, fails
 
@@ -1402,6 +1405,7 @@ def main(a):
                                past_mid=(POOL["s"][:, 0] > 0).float().mean().item(),
                                doomed=(D.interp(Vstar, POOL["s"]) <= 0).float().mean().item(),  # analysis (V*)
                                resets_from_pool=RST["pool"] / max(1, RST["pool"] + RST["start"]),
+                               n_resets=RST["pool"] + RST["start"],
                                pool_resets_past_mid=RST["deep"] / max(1, RST["pool"])),
                            trace_states=None if trace_rb is None else trace_rb.n,
                            replay_novelty=novelty(rb.s[torch.randint(0, rb.n, (4096,), device=dev)]).mean().item(),
@@ -1620,6 +1624,8 @@ if __name__ == "__main__":
     ap.add_argument("--reset-frac", type=float, default=0.5)
     ap.add_argument("--reset-perturb-th", type=float, default=0.0, help="perturbed resets: add U(-th, th) to each pool "
                     "state's heading (3.1416 = uniform heading); applies to any --reset-pool")
+    ap.add_argument("--pool-ep-len", type=int, default=0, help="2026-12-26: episodes that start from the reset pool end after "
+                    "this many steps (0: normal --ep-len); more resets per collection step")
     ap.add_argument("--reset-perturb-pos", type=float, default=0.0, help="perturbed resets: N(0, pos) position jitter")
     ap.add_argument("--reset-oversample", type=int, default=8)
     ap.add_argument("--pool-size", type=int, default=4096)
