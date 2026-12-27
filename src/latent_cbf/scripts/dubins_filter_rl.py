@@ -463,13 +463,35 @@ def main(a):
         t = FLAG["it"] / max(1, a.conc_iters)
         return a.flag_frac * min(1.0, max(0.0, (fb - t) / max(1e-9, fb - fa)))
 
+    UNEAR = {"pool": None, "thr": None, "keep": None}
+
+    @torch.no_grad()
+    def unear_refresh():
+        """--uniform-near-q (2026-12-27 location-vs-volume test): pool of uniform states kept only if their k-NN novelty vs
+        replay is <= the q-quantile of replay states' own novelty, i.e. uniform spread restricted to the explored region."""
+        if rb.n == 0: return
+        nov_refresh()
+        ref_nov = novelty(rb.s[torch.randint(0, rb.n, (8192,), device=dev)])
+        thr = torch.quantile(ref_nov, a.uniform_near_q).item(); keep, tried = [], 0
+        while sum(len(k) for k in keep) < a.unear_pool and tried < 50 * a.unear_pool:
+            c = D.sample_states(65536); tried += len(c); keep.append(c[novelty(c) <= thr])
+        P = torch.cat(keep)[:a.unear_pool]
+        UNEAR.update(pool=P, thr=thr, keep=len(P) / max(1, tried))
+
+    def uni_states(k):
+        if a.uniform_near_q <= 0: return D.sample_states(k)
+        if UNEAR["pool"] is None: unear_refresh()
+        P = UNEAR["pool"]
+        if P is None or len(P) == 0: return D.sample_states(k)
+        return P[torch.randint(0, len(P), (k,), device=dev)]
+
     def safety_update():
         if a.safety_states == "uniform":  # upper-bound coverage: states uniform over the arena
             X = D.sample_states(a.batch); G = reset_goals(a.batch, X)
             return safety_step(X, G)
         X, G = rollout_states()
         if a.uniform_frac > 0:  # 2026-12-22: a fixed share of V_safe's training states uniform over the arena (coverage)
-            k = int(round(len(X) * a.uniform_frac)); Xu = D.sample_states(k)
+            k = int(round(len(X) * a.uniform_frac)); Xu = uni_states(k)
             X = torch.cat([Xu, X[k:]]); G = torch.cat([reset_goals(k, Xu), G[k:]])
         return safety_step(X, G)
 
@@ -481,7 +503,7 @@ def main(a):
         for _ in range(4):
             Xr = rollout_states()[0]
             if a.uniform_frac > 0:
-                k = int(round(len(Xr) * a.uniform_frac)); Xr = torch.cat([D.sample_states(k), Xr[k:]])
+                k = int(round(len(Xr) * a.uniform_frac)); Xr = torch.cat([uni_states(k), Xr[k:]])
             X.append(Xr)
         X = torch.cat(X); v = D.interp(Vstar, X); alive = D.margin(X) > 0
         return dict(crashed=(~alive).float().mean().item(), doomed_band=(alive & (v <= 0) & (v > -0.3)).float().mean().item(),
@@ -1072,8 +1094,11 @@ def main(a):
         alive = torch.ones(len(s), device=dev)
         for _ in range(a.h_task):
             act = pa(s, g)
-            a_ex, w_ex, _, _, _ = cbf_filter(Vf, pif, s, act, a.alpha)
-            act_exec = w_ex * act + (a_ex - w_ex * act).detach()
+            if A.get("kind") == "novelty" and a.explore_filter == 0:
+                act_exec = act  # --explore-filter 0: the explorer plans without the filter, as it is collected
+            else:
+                a_ex, w_ex, _, _, _ = cbf_filter(Vf, pif, s, act, a.alpha)
+                act_exec = w_ex * act + (a_ex - w_ex * act).detach()
             s2 = fx(s, act_exec); m2 = D.margin(s2); fail = m2 < 0
             if A.get("bonus", 0.0) > 0:  # --adv-bonus (2026-12-22): reach states the filter thinks safe but V_adv expects to win
                 bon.append(alive * (~fail).float() * (Vf(s2) - Va_t(s2, g)).clamp(min=0))
@@ -1114,6 +1139,8 @@ def main(a):
     GOAL_ENDS = {"on": False}  # concurrent nominal: its episodes end at the goal
     REGION = dict(steps=0, right=0, right_top=0, right_bot=0)  # real adversary/control steps past the gap (x > 0), per round
 
+    COLL = {"unf": False, "steps": 0, "unf_steps": 0}
+
     @torch.no_grad()
     def collect_adv(n_steps, pol, noise, buf=None, pool=False):
         """Real episodes of pol through the current filter into adv_rb. -> (episodes, failures)."""
@@ -1130,6 +1157,10 @@ def main(a):
             act = pol(s, gl)
             if noise: act = (act + a.expl * torch.randn_like(act)).clamp(-D.WMAX, D.WMAX)
             ex = cbf_filter(Vf, pif, s, act, a.alpha)[0]
+            if COLL["unf"]:  # --explore-filter 0: the learned explorer's episodes skip the filter (sticky ones keep it)
+                m_ = ~adv_env["mix"] if "mix" in adv_env else torch.ones(len(s), dtype=torch.bool, device=dev)
+                ex = torch.where(m_.view(-1, *[1] * (act.dim() - 1)), act, ex)
+                COLL["steps"] += len(s); COLL["unf_steps"] += int(m_.sum())
             s2 = D.f(s, ex); _, fail, reach = step_outcome(s, s2, gl)
             (buf if buf is not None else adv_rb).add(s, gl, ex, s2)  # the episode's goal (used by a nominal in safety_update)
             if hist is not None:  # --crash-frac: keep each env's last crash_k states; on a real crash, store this episode's part
@@ -1256,6 +1287,7 @@ def main(a):
         A = (new_adversary(a.adv_bonus, "novelty" if a.explore_novelty else "attack", a.adv_optimism)
              if a.adv_policy == "learned" else None)
         A_ROLL.clear(); A_ROLL.update(A or {})  # rollouts' handle on the adversary (pink-noise path)
+        COLL["unf"] = A is not None and A.get("kind") == "novelty" and a.explore_filter == 0
         ROLL["pol"] = (lambda x, g=None: A["pa"](x, G_ADV.expand(len(x), -1))) if A is not None else None
         ROLL["det"] = A is not None and a.adv_pop == 0  # deterministic single adversary: rollouts compute it only where used
         pol = (lambda s, g: A["pa"](s, G_ADV.expand(len(s), -1))) if A is not None else STICKY
@@ -1370,8 +1402,10 @@ def main(a):
             print(f"[{tag}] resumed after iteration {st['it']} (replay {rb.n}, {st['sec']:.0f}s so far)", flush=True)
         for it in range(start, a.conc_iters + 1):
             for k_ in REGION: REGION[k_] = 0
+            COLL["steps"] = COLL["unf_steps"] = 0
             FLAG["it"] = it
             nov_refresh()  # --explore-novelty / --adv-optimism: novelty against the current replay
+            if a.uniform_near_q > 0: unear_refresh()
             if a.reset_pool != "none": pool_refresh()
             if A is not None and a.adv_pop > 0:  # this iteration's real episodes: a random population member
                 j = int(torch.randint(0, len(POP) + 1, (1,)))
@@ -1400,6 +1434,11 @@ def main(a):
                            vgap=vgap() if (A is not None and A.get("kind") == "attack") else None,
                            replay_x_frac={f"{xt:g}": (rb.s[:rb.n, 0] > xt).float().mean().item() for xt in (-D.BX / 2, 0.0, D.BX / 2)},
                            train_states=train_state_mix(),
+                           unfiltered_share=(COLL["unf_steps"] / max(1, COLL["steps"])) if COLL["unf"] else None,
+                           uniform_near=dict(thr=UNEAR["thr"], keep=UNEAR["keep"],
+                                             past_mid=(UNEAR["pool"][:, 0] > 0).float().mean().item(),
+                                             doomed=((D.margin(UNEAR["pool"]) > 0) & (D.interp(Vstar, UNEAR["pool"]) <= 0)).float().mean().item())
+                                        if UNEAR["pool"] is not None else None,
                            reset_pool=None if POOL["s"] is None else dict(
                                src={k_: v_ / len(POOL["s"]) for k_, v_ in POOL["src"].items()},
                                past_mid=(POOL["s"][:, 0] > 0).float().mean().item(),
@@ -1593,6 +1632,11 @@ if __name__ == "__main__":
                     "--crash-k states before real crashes in online collection (through the filter) (2026-12-22)")
     ap.add_argument("--crash-k", type=int, default=20)
     ap.add_argument("--crash-cap", type=int, default=20000, help="crash-state buffer size (keeps the most recent)")
+    ap.add_argument("--uniform-near-q", type=float, default=0.0, help="2026-12-27: >0 restricts --uniform-frac states to the "
+                    "explored region: keep uniform states whose k-NN novelty vs replay <= this quantile of replay states' own novelty")
+    ap.add_argument("--unear-pool", type=int, default=200000, help="--uniform-near-q: pool size, rebuilt each iteration")
+    ap.add_argument("--explore-filter", type=int, default=1, help="2026-12-27: 0 = the --explore-novelty explorer collects and "
+                    "plans WITHOUT the CBF filter (sticky episodes under --mix-sticky stay filtered)")
     ap.add_argument("--uniform-frac", type=float, default=0.0, help="share of V_safe's training states drawn uniformly over "
                     "the arena (rest: replay starts + rollouts); --safety-states uniform = all (2026-12-22)")
     ap.add_argument("--post-fail-steps", type=int, default=0, help="after a crash keep recording while still failed, up to "
