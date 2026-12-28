@@ -485,6 +485,33 @@ def main(a):
         if P is None or len(P) == 0: return D.sample_states(k)
         return P[torch.randint(0, len(P), (k,), device=dev)]
 
+    CEX = {"s": None, "attacks": 0, "crash_rate": None}
+
+    @torch.no_grad()
+    def oracle_attack():
+        """--oracle-cex-frac (2026-12-27, ORACLE / ANALYSIS ONLY: uses the true value V*). Greedy attack on the current filter
+        with the true dynamics: from --oracle-starts training starts, each step tries 21 turn rates, filters each, and takes
+        the one whose filtered next state has the lowest V*. For every crashed episode, its last --oracle-k states before
+        the crash (the approach to the point of no return) go into a counterexample buffer (newest first, --oracle-cap)."""
+        n = a.oracle_starts; s, _ = reset(n, Vstar); props = torch.linspace(-D.WMAX, D.WMAX, 21, device=dev)
+        alive = torch.ones(n, dtype=torch.bool, device=dev); hist = s[:, None].repeat(1, a.oracle_k, 1); got = []
+        for _ in range(a.oracle_horizon):
+            best_v = torch.full((n,), float("inf"), device=dev); best_x = s.clone()
+            for k in range(21):
+                ex = cbf_filter(Vf, pif, s, props[k].expand(n), a.alpha)[0]
+                x2 = D.f(s, ex); v2 = D.interp(Vstar, x2); better = v2 < best_v
+                best_v = torch.where(better, v2, best_v); best_x = torch.where(better[:, None], x2, best_x)
+            hist = torch.cat([hist[:, 1:], s[:, None]], 1)
+            s = torch.where(alive[:, None], best_x, s)
+            crash = alive & (D.margin(s) < 0)
+            if crash.any(): got.append(hist[crash].reshape(-1, 3))
+            alive = alive & ~crash
+            if not alive.any(): break
+        CEX["attacks"] += 1; CEX["crash_rate"] = 1 - alive.float().mean().item()
+        if got:
+            new = torch.cat(got); new = new[D.margin(new) > 0]
+            CEX["s"] = new if CEX["s"] is None else torch.cat([new, CEX["s"]])[:a.oracle_cap]
+
     def safety_update():
         if a.safety_states == "uniform":  # upper-bound coverage: states uniform over the arena
             X = D.sample_states(a.batch); G = reset_goals(a.batch, X)
@@ -493,6 +520,10 @@ def main(a):
         if a.uniform_frac > 0:  # 2026-12-22: a fixed share of V_safe's training states uniform over the arena (coverage)
             k = int(round(len(X) * a.uniform_frac)); Xu = uni_states(k)
             X = torch.cat([Xu, X[k:]]); G = torch.cat([reset_goals(k, Xu), G[k:]])
+        if a.oracle_cex_frac > 0 and CEX["s"] is not None and len(CEX["s"]):  # oracle counterexamples, after the uniform share
+            k0 = int(round(len(X) * a.uniform_frac)); kc = int(round(len(X) * a.oracle_cex_frac))
+            Xc = CEX["s"][torch.randint(0, len(CEX["s"]), (kc,), device=dev)]
+            X = torch.cat([X[:k0], Xc, X[k0 + kc:]]); G = torch.cat([G[:k0], reset_goals(kc, Xc), G[k0 + kc:]])
         return safety_step(X, G)
 
     @torch.no_grad()
@@ -1362,6 +1393,7 @@ def main(a):
                       trace_rb=None if trace_rb is None else dict(n=trace_rb.n, i=trace_rb.i, s=trace_rb.s[:trace_rb.n].cpu(),
                                                                    g=trace_rb.g[:trace_rb.n].cpu()),
                       ens=None if ENS["nets"] is None else dict(nets=[m_.state_dict() for m_ in ENS["nets"]], opt=ENS["opt"].state_dict()),
+                      cex=None if CEX["s"] is None else dict(s=CEX["s"].cpu(), attacks=CEX["attacks"], crash_rate=CEX["crash_rate"]),
                       rng=torch.get_rng_state(), cuda_rng=torch.cuda.get_rng_state() if cuda else None)
             tmp = RES.with_name(RES.name + ".tmp"); torch.save(st, tmp); tmp.replace(RES)
         start = 1
@@ -1393,6 +1425,8 @@ def main(a):
             if trace_rb is not None and st.get("trace_rb") is not None:
                 c_ = st["trace_rb"]; trace_rb.s[:c_["n"]] = c_["s"].to(dev); trace_rb.g[:c_["n"]] = c_["g"].to(dev)
                 trace_rb.n, trace_rb.i = c_["n"], c_["i"]
+            if st.get("cex") is not None:
+                CEX.update(s=st["cex"]["s"].to(dev), attacks=st["cex"]["attacks"], crash_rate=st["cex"]["crash_rate"])
             if ENS["nets"] is not None and st.get("ens") is not None:
                 for m_, sd in zip(ENS["nets"], st["ens"]["nets"]): m_.load_state_dict(sd)
                 ENS["opt"].load_state_dict(st["ens"]["opt"])
@@ -1407,6 +1441,7 @@ def main(a):
             nov_refresh()  # --explore-novelty / --adv-optimism: novelty against the current replay
             if a.uniform_near_q > 0: unear_refresh()
             if a.reset_pool != "none": pool_refresh()
+            if a.oracle_cex_frac > 0 and (it - 1) % a.oracle_every == 0: oracle_attack()
             if A is not None and a.adv_pop > 0:  # this iteration's real episodes: a random population member
                 j = int(torch.randint(0, len(POP) + 1, (1,)))
                 pol = (lambda s, g: A["pa"](s, G_ADV.expand(len(s), -1))) if j == 0 else (lambda s, g, n=POP[j - 1]: n(s, G_ADV.expand(len(s), -1)))
@@ -1434,6 +1469,9 @@ def main(a):
                            vgap=vgap() if (A is not None and A.get("kind") == "attack") else None,
                            replay_x_frac={f"{xt:g}": (rb.s[:rb.n, 0] > xt).float().mean().item() for xt in (-D.BX / 2, 0.0, D.BX / 2)},
                            train_states=train_state_mix(),
+                           oracle=dict(crash_rate=CEX["crash_rate"], cex=0 if CEX["s"] is None else len(CEX["s"]),
+                                       doomed=None if CEX["s"] is None else (D.interp(Vstar, CEX["s"]) <= 0).float().mean().item())
+                                  if a.oracle_cex_frac > 0 else None,
                            unfiltered_share=(COLL["unf_steps"] / max(1, COLL["steps"])) if COLL["unf"] else None,
                            uniform_near=dict(thr=UNEAR["thr"], keep=UNEAR["keep"],
                                              past_mid=(UNEAR["pool"][:, 0] > 0).float().mean().item(),
@@ -1632,6 +1670,13 @@ if __name__ == "__main__":
                     "--crash-k states before real crashes in online collection (through the filter) (2026-12-22)")
     ap.add_argument("--crash-k", type=int, default=20)
     ap.add_argument("--crash-cap", type=int, default=20000, help="crash-state buffer size (keeps the most recent)")
+    ap.add_argument("--oracle-cex-frac", type=float, default=0.0, help="2026-12-27 ORACLE / analysis only: share of V_safe's "
+                    "training states taken from counterexamples found by a V*-greedy attack on the current filter (0 = off)")
+    ap.add_argument("--oracle-every", type=int, default=5, help="--oracle-cex-frac: attack every N iterations")
+    ap.add_argument("--oracle-starts", type=int, default=300, help="--oracle-cex-frac: attacked episodes per attack")
+    ap.add_argument("--oracle-horizon", type=int, default=400, help="--oracle-cex-frac: attack episode length")
+    ap.add_argument("--oracle-k", type=int, default=20, help="--oracle-cex-frac: states kept before each crash")
+    ap.add_argument("--oracle-cap", type=int, default=50000, help="--oracle-cex-frac: counterexample buffer size (newest kept)")
     ap.add_argument("--uniform-near-q", type=float, default=0.0, help="2026-12-27: >0 restricts --uniform-frac states to the "
                     "explored region: keep uniform states whose k-NN novelty vs replay <= this quantile of replay states' own novelty")
     ap.add_argument("--unear-pool", type=int, default=200000, help="--uniform-near-q: pool size, rebuilt each iteration")
